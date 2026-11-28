@@ -2590,6 +2590,7 @@ dependencies = [
 name = "nova"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "nova-core",
  "serde",
  "serde_json",

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { SetupWizard } from "./features/setup/SetupWizard";
+import { ChatView } from "./features/chat/ChatView";
+import { CalendarView } from "./features/calendar/CalendarView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { api, normalizeError } from "./lib/api";
 import { useAppStore, type NavSection } from "./lib/store";
@@ -112,17 +114,9 @@ export function App() {
 
       <main className="flex-1 overflow-hidden">
         {activeSection === "chat" && (
-          <SectionPlaceholder
-            title="Chat"
-            description="Local AI workspace powered by Ollama. Coming in Milestone 3."
-          />
+          <ChatView activeModel={appInfo?.active_model ?? null} />
         )}
-        {activeSection === "calendar" && (
-          <SectionPlaceholder
-            title="Calendar"
-            description="Private local calendar with reminders and ICS/Windows sync."
-          />
-        )}
+        {activeSection === "calendar" && <CalendarView />}
         {activeSection === "mail" && (
           <SectionPlaceholder
             title="Mail"

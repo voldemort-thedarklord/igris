@@ -1,7 +1,12 @@
+pub mod agent;
+pub mod calendar;
+pub mod chat_store;
 pub mod db;
 pub mod error;
 pub mod hardware;
+pub mod memory;
 pub mod models_catalog;
+pub mod notes;
 pub mod ollama;
 pub mod secrets;
 pub mod settings;

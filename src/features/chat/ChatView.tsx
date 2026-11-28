@@ -1,0 +1,419 @@
+import { useEffect, useRef, useState } from "react";
+import { Plus, Send, Square, Trash2 } from "lucide-react";
+import { api, normalizeError } from "../../lib/api";
+import { events } from "../../lib/events";
+import { Markdown } from "../../components/Markdown";
+import { ToolStep, type ToolStepData } from "../../components/ToolStep";
+import { ApprovalCard, type PendingApproval } from "../../components/ApprovalCard";
+import type { Conversation } from "../../bindings/Conversation";
+import type { ChatMessage } from "../../bindings/ChatMessage";
+
+interface ChatViewProps {
+  activeModel: string | null;
+}
+
+export function ChatView({ activeModel }: ChatViewProps) {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
+  const [liveSteps, setLiveSteps] = useState<ToolStepData[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const activeIdRef = useRef<string | null>(null);
+  activeIdRef.current = activeId;
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const loadConversations = async (selectFirst = false) => {
+    const list = await api.listConversations();
+    setConversations(list);
+    if (selectFirst && list.length > 0 && !activeIdRef.current) {
+      setActiveId(list[0].id);
+    }
+  };
+
+  const loadMessages = async (convId: string) => {
+    const msgs = await api.getMessages(convId);
+    setMessages(msgs);
+  };
+
+  useEffect(() => {
+    void loadConversations(true);
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) {
+      setMessages([]);
+      return;
+    }
+    void loadMessages(activeId);
+  }, [activeId]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, streamingText, liveSteps, pendingApproval]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void events
+      .onChatEvent((ev) => {
+        if (ev.conversation_id !== activeIdRef.current) return;
+
+        switch (ev.kind) {
+          case "token":
+            if (ev.delta) setStreamingText((prev) => prev + ev.delta);
+            break;
+          case "reset_content":
+            setStreamingText("");
+            break;
+          case "tool_start":
+            setLiveSteps((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-${prev.length}`,
+                toolName: ev.tool_name ?? "tool",
+                args: ev.args,
+                status: "running",
+              },
+            ]);
+            break;
+          case "approval_required":
+            if (ev.approval_id && ev.tool_name && ev.risk) {
+              setPendingApproval({
+                approvalId: ev.approval_id,
+                toolName: ev.tool_name,
+                args: ev.args,
+                risk: ev.risk,
+                summary: ev.summary ?? ev.tool_name,
+              });
+              setLiveSteps((prev) =>
+                prev.map((s, idx) =>
+                  idx === prev.length - 1 ? { ...s, status: "approval" } : s
+                )
+              );
+            }
+            break;
+          case "tool_result":
+            setPendingApproval(null);
+            setLiveSteps((prev) =>
+              prev.map((s, idx) =>
+                idx === prev.length - 1
+                  ? {
+                      ...s,
+                      result: ev.result ?? "",
+                      status:
+                        ev.result === "User denied this action." ? "denied" : "done",
+                    }
+                  : s
+              )
+            );
+            break;
+          case "message_done":
+            setStreamingText("");
+            break;
+          case "error":
+            setError(ev.error ?? "Agent error");
+            setStreaming(false);
+            setPendingApproval(null);
+            break;
+          case "done":
+            setStreaming(false);
+            setStreamingText("");
+            setLiveSteps([]);
+            setPendingApproval(null);
+            if (activeIdRef.current) {
+              void loadMessages(activeIdRef.current);
+              void loadConversations(false);
+            }
+            break;
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => unlisten?.();
+  }, []);
+
+  const handleNewChat = async () => {
+    const conv = await api.createConversation();
+    setConversations((prev) => [conv, ...prev]);
+    setActiveId(conv.id);
+    setMessages([]);
+    setStreamingText("");
+    setLiveSteps([]);
+    setPendingApproval(null);
+    setError(null);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        void handleNewChat();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text || streaming) return;
+    setError(null);
+
+    let convId = activeId;
+    if (!convId) {
+      const conv = await api.createConversation();
+      setConversations((prev) => [conv, ...prev]);
+      convId = conv.id;
+      setActiveId(convId);
+      activeIdRef.current = convId;
+    }
+
+    setInput("");
+    setStreaming(true);
+    setStreamingText("");
+    setLiveSteps([]);
+    setPendingApproval(null);
+
+    // Optimistic local user message until done reloads persisted thread
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `optimistic-${Date.now()}`,
+        conversation_id: convId,
+        seq: prev.length + 1,
+        role: "user",
+        content: text,
+        tool_calls: null,
+        tool_name: null,
+        created_at: Math.floor(Date.now() / 1000),
+      },
+    ]);
+
+    try {
+      await api.sendChatMessage(convId, text);
+    } catch (err) {
+      setError(normalizeError(err).message);
+      setStreaming(false);
+    }
+  };
+
+  const handleDeleteConv = async (id: string) => {
+    await api.deleteConversation(id);
+    const remaining = conversations.filter((c) => c.id !== id);
+    setConversations(remaining);
+    if (activeId === id) {
+      setActiveId(remaining[0]?.id ?? null);
+    }
+  };
+
+  const handleApprove = async (approvalId: string, editedArgs?: unknown) => {
+    try {
+      await api.resolveApproval(approvalId, "Approve", editedArgs ?? null);
+      setPendingApproval(null);
+    } catch (err) {
+      setError(normalizeError(err).message);
+    }
+  };
+
+  const handleDeny = async (approvalId: string) => {
+    try {
+      await api.resolveApproval(approvalId, "Deny", null);
+      setPendingApproval(null);
+    } catch (err) {
+      setError(normalizeError(err).message);
+    }
+  };
+
+  // Group persisted tool results by matching sequence after assistant tool_calls
+  const renderedMessages = messages.filter((m) => m.role !== "system");
+
+  return (
+    <div className="flex h-full w-full overflow-hidden">
+      {/* Conversation list */}
+      <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-surface/60">
+        <div className="flex items-center justify-between border-b border-border px-3.5 py-3">
+          <span className="text-xs font-medium text-muted">Conversations</span>
+          <button
+            type="button"
+            onClick={() => void handleNewChat()}
+            title="New Chat (Ctrl+N)"
+            className="inline-flex items-center gap-1 rounded-lg bg-surface-2 px-2 py-1 text-xs text-text hover:bg-accent/15 hover:text-accent"
+          >
+            <Plus className="h-3.5 w-3.5" /> New
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {conversations.length === 0 ? (
+            <div className="px-2 py-6 text-center text-xs text-muted">
+              No conversations yet.
+            </div>
+          ) : (
+            conversations.map((c) => (
+              <div
+                key={c.id}
+                className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-xs transition-colors ${
+                  c.id === activeId
+                    ? "bg-surface-2 text-text"
+                    : "text-muted hover:bg-surface-2/60 hover:text-text"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveId(c.id)}
+                  className="flex-1 truncate text-left"
+                >
+                  {c.title}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Delete ${c.title}`}
+                  onClick={() => void handleDeleteConv(c.id)}
+                  className="ml-1 rounded p-1 opacity-0 group-hover:opacity-100 hover:text-red-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+
+      {/* Main chat pane */}
+      <div className="flex flex-1 flex-col overflow-hidden">
+        <header className="flex items-center justify-between border-b border-border px-6 py-3">
+          <div className="text-xs font-medium text-text">
+            {conversations.find((c) => c.id === activeId)?.title ?? "New Chat"}
+          </div>
+          <div className="rounded-full border border-border bg-surface px-3 py-1 text-[11px] text-muted">
+            Model: <span className="text-text">{activeModel ?? "None"}</span>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto max-w-3xl space-y-4">
+            {renderedMessages.length === 0 && !streaming && (
+              <div className="py-16 text-center">
+                <h2 className="text-base font-medium text-text">Ask Nova anything</h2>
+                <p className="mt-1 text-xs text-muted">
+                  100% local via Ollama. Side-effecting actions always pause for your approval.
+                </p>
+              </div>
+            )}
+
+            {renderedMessages.map((msg) => {
+              if (msg.role === "user") {
+                return (
+                  <div key={msg.id} className="flex justify-end">
+                    <div className="max-w-[80%] rounded-2xl bg-accent/15 px-4 py-2.5 text-sm text-text whitespace-pre-wrap">
+                      {msg.content}
+                    </div>
+                  </div>
+                );
+              }
+              if (msg.role === "tool") {
+                return (
+                  <ToolStep
+                    key={msg.id}
+                    step={{
+                      id: msg.id,
+                      toolName: msg.tool_name ?? "tool",
+                      args: {},
+                      result: msg.content,
+                      status:
+                        msg.content === "User denied this action." ? "denied" : "done",
+                    }}
+                  />
+                );
+              }
+              return (
+                <div key={msg.id} className="space-y-1.5">
+                  {msg.tool_calls?.map((tc, i) => (
+                    <ToolStep
+                      key={`${msg.id}-tc-${i}`}
+                      step={{
+                        id: `${msg.id}-tc-${i}`,
+                        toolName: tc.name,
+                        args: tc.arguments,
+                        status: "done",
+                      }}
+                    />
+                  ))}
+                  {msg.content && <Markdown content={msg.content} />}
+                </div>
+              );
+            })}
+
+            {liveSteps.map((step) => (
+              <ToolStep key={step.id} step={step} />
+            ))}
+
+            {pendingApproval && (
+              <ApprovalCard
+                approval={pendingApproval}
+                onApprove={(id, edited) => void handleApprove(id, edited)}
+                onDeny={(id) => void handleDeny(id)}
+              />
+            )}
+
+            {streaming && streamingText && <Markdown content={streamingText} />}
+            {streaming && !streamingText && !pendingApproval && liveSteps.length === 0 && (
+              <div className="text-xs text-muted animate-pulse">Thinking...</div>
+            )}
+
+            {error && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+                {error}
+              </div>
+            )}
+
+            <div ref={bottomRef} />
+          </div>
+        </div>
+
+        <div className="border-t border-border bg-bg p-4">
+          <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-border bg-surface p-2">
+            <textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder="Message Nova... (Enter to send, Shift+Enter for newline)"
+              rows={2}
+              className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text placeholder:text-muted/60 focus:outline-none"
+            />
+            {streaming ? (
+              <button
+                type="button"
+                aria-label="Stop generation"
+                onClick={() => activeId && void api.cancelChat(activeId)}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/20 text-red-300 hover:bg-red-500/30"
+              >
+                <Square className="h-4 w-4" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label="Send message"
+                disabled={!input.trim()}
+                onClick={() => void handleSend()}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-bg hover:opacity-90 disabled:opacity-40"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

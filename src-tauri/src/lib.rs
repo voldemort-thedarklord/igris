@@ -1,8 +1,10 @@
 pub mod commands;
 pub mod logging;
 pub mod state;
+pub mod windows_calendar;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,13 +25,54 @@ pub fn run() {
                 .path()
                 .app_log_dir()
                 .unwrap_or_else(|_| data_dir.join("logs"));
+            let default_workspace_dir = app
+                .path()
+                .document_dir()
+                .unwrap_or_else(|_| data_dir.clone())
+                .join("Nova Projects");
             let db_path = data_dir.join("nova.db");
 
             let log_guard = logging::init_logging(&log_dir);
             tracing::info!(db = %db_path.display(), "Starting Nova");
 
-            let state = state::AppState::init(db_path, log_dir, log_guard);
+            let state = state::AppState::init(db_path, log_dir, default_workspace_dir, log_guard);
             app.manage(state);
+
+            // Background calendar reminder worker (every 30s)
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                loop {
+                    ticker.tick().await;
+                    let Ok(db) = app_handle.state::<state::AppState>().require_db() else {
+                        continue;
+                    };
+                    let now_ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    if let Ok(Ok(due)) = tokio::task::spawn_blocking(move || {
+                        nova_core::calendar::reminders::poll_and_record_due_reminders(&db, now_ts)
+                    })
+                    .await
+                    {
+                        for r in due {
+                            let body = if r.minutes_before == 0 {
+                                format!("{} is starting now", r.title)
+                            } else {
+                                format!("{} starts in {} min", r.title, r.minutes_before)
+                            };
+                            let _ = app_handle
+                                .notification()
+                                .builder()
+                                .title("Nova Reminder")
+                                .body(&body)
+                                .show();
+                            let _ = app_handle.emit("calendar://reminder", r);
+                        }
+                    }
+                }
+            });
 
             Ok(())
         })
@@ -51,6 +94,24 @@ pub fn run() {
             commands::setup::cancel_pull,
             commands::setup::delete_model,
             commands::setup::complete_setup,
+            commands::chat::list_conversations,
+            commands::chat::create_conversation,
+            commands::chat::delete_conversation,
+            commands::chat::get_messages,
+            commands::chat::send_chat_message,
+            commands::chat::cancel_chat,
+            commands::chat::resolve_approval,
+            commands::memory::list_memories,
+            commands::memory::delete_memory,
+            commands::memory::clear_memories,
+            commands::calendar::list_calendar_events,
+            commands::calendar::create_calendar_event,
+            commands::calendar::update_calendar_event,
+            commands::calendar::delete_calendar_event,
+            commands::calendar::export_calendar_ics,
+            commands::calendar::import_calendar_ics,
+            commands::calendar::open_in_windows_calendar,
+            commands::calendar::sync_windows_calendar,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nova");
