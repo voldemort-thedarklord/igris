@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Mic, Plus, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
+import { useAppStore } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { ToolStep, type ToolStepData } from "../../components/ToolStep";
 import { ApprovalCard, type PendingApproval } from "../../components/ApprovalCard";
@@ -26,11 +27,13 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { pendingVoiceCommand, setPendingVoiceCommand } = useAppStore();
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
   const autoSpeakRef = useRef(false);
   autoSpeakRef.current = autoSpeak;
+  const voiceTurnActiveRef = useRef(false);
   const streamingBufRef = useRef("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -68,24 +71,22 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
   }, [messages, streamingText, liveSteps, pendingApproval]);
 
   useEffect(() => {
-    let unlistenChat: (() => void) | undefined;
-    let unlistenVoiceCmd: (() => void) | undefined;
+    if (!pendingVoiceCommand) return;
+    voiceTurnActiveRef.current = true;
+    setActiveId(pendingVoiceCommand.conversation_id);
+    activeIdRef.current = pendingVoiceCommand.conversation_id;
+    setStreaming(true);
+    setStreamingText("");
+    streamingBufRef.current = "";
+    setLiveSteps([]);
+    setPendingApproval(null);
+    void loadConversations(false);
+    void loadMessages(pendingVoiceCommand.conversation_id);
+    setPendingVoiceCommand(null);
+  }, [pendingVoiceCommand, setPendingVoiceCommand]);
 
-    void events
-      .onVoiceCommand((ev) => {
-        setActiveId(ev.conversation_id);
-        activeIdRef.current = ev.conversation_id;
-        setStreaming(true);
-        setStreamingText("");
-        streamingBufRef.current = "";
-        setLiveSteps([]);
-        setPendingApproval(null);
-        void loadConversations(false);
-        void loadMessages(ev.conversation_id);
-      })
-      .then((fn) => {
-        unlistenVoiceCmd = fn;
-      });
+  useEffect(() => {
+    let unlistenChat: (() => void) | undefined;
 
     void events
       .onChatEvent((ev) => {
@@ -148,6 +149,7 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
             setStreamingText("");
             break;
           case "error":
+            voiceTurnActiveRef.current = false;
             setError(ev.error ?? "Agent error");
             setStreaming(false);
             setPendingApproval(null);
@@ -157,13 +159,15 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
             setStreamingText("");
             setLiveSteps([]);
             setPendingApproval(null);
+            const wasVoiceTurn = voiceTurnActiveRef.current;
+            voiceTurnActiveRef.current = false;
             const finalText = streamingBufRef.current;
             streamingBufRef.current = "";
             if (activeIdRef.current) {
               void loadMessages(activeIdRef.current);
               void loadConversations(false);
             }
-            if (autoSpeakRef.current && finalText.trim()) {
+            if (autoSpeakRef.current && !wasVoiceTurn && finalText.trim()) {
               void api.speakText(finalText).catch(() => {});
             }
             break;
@@ -175,7 +179,6 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
       });
     return () => {
       unlistenChat?.();
-      unlistenVoiceCmd?.();
     };
   }, []);
 
@@ -216,6 +219,7 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
     }
 
     setInput("");
+    voiceTurnActiveRef.current = false;
     setStreaming(true);
     setStreamingText("");
     streamingBufRef.current = "";

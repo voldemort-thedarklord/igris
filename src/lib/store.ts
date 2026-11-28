@@ -4,6 +4,12 @@ import type { AppError } from "../bindings/AppError";
 
 export type NavSection = "chat" | "calendar" | "mail" | "projects" | "settings";
 
+export interface PendingVoiceCommand {
+  conversation_id: string;
+  transcript: string;
+  seq: number;
+}
+
 interface AppStoreState {
   activeSection: NavSection;
   setActiveSection: (section: NavSection) => void;
@@ -11,6 +17,8 @@ interface AppStoreState {
   setAppInfo: (info: AppInfo | null) => void;
   dbError: AppError | null;
   setDbError: (err: AppError | null) => void;
+  pendingVoiceCommand: PendingVoiceCommand | null;
+  setPendingVoiceCommand: (cmd: PendingVoiceCommand | null) => void;
 }
 
 export const useAppStore = create<AppStoreState>((set) => ({
@@ -20,4 +28,6 @@ export const useAppStore = create<AppStoreState>((set) => ({
   setAppInfo: (appInfo) => set({ appInfo }),
   dbError: null,
   setDbError: (dbError) => set({ dbError }),
+  pendingVoiceCommand: null,
+  setPendingVoiceCommand: (pendingVoiceCommand) => set({ pendingVoiceCommand }),
 }));

@@ -62,7 +62,30 @@ pub fn run() {
             let app_for_voice = app.handle().clone();
             let sink = Arc::new(move |ev: VoiceEvent| {
                 let _ = app_for_voice.emit("voice://event", &ev);
-                if ev.kind == "command_transcribed" {
+                if ev.kind == "wake_word_detected" {
+                    let app_bg = app_for_voice.clone();
+                    let phrase = ev.wake_phrase.clone();
+                    let transcript = ev.transcript.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let show_win = match app_bg.state::<state::AppState>().require_db() {
+                            Ok(db) => tokio::task::spawn_blocking(move || {
+                                state::load_voice_config_sync(&db).show_window_on_wake
+                            })
+                            .await
+                            .unwrap_or(true),
+                            Err(_) => true,
+                        };
+                        tracing::info!(
+                            phrase = ?phrase,
+                            transcript = ?transcript,
+                            show_window_on_wake = show_win,
+                            "Wake word detected"
+                        );
+                        if show_win {
+                            tray::show_main_window(&app_bg);
+                        }
+                    });
+                } else if ev.kind == "command_transcribed" {
                     if let Some(transcript) = ev.transcript.clone() {
                         let app_bg = app_for_voice.clone();
                         tauri::async_runtime::spawn(async move {
@@ -155,9 +178,7 @@ pub fn run() {
             }
 
             if std::env::args().any(|a| a == "--minimized") {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
+                tray::hide_main_window(app.handle());
             }
 
             // Background calendar reminder worker (every 30s)
@@ -279,9 +300,7 @@ pub fn run() {
             ..
         } if label == "main" => {
             api.prevent_close();
-            if let Some(win) = app_handle.get_webview_window("main") {
-                let _ = win.hide();
-            }
+            tray::hide_main_window(app_handle);
         }
         RunEvent::Exit => {
             let state = app_handle.state::<state::AppState>();

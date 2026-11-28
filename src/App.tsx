@@ -23,8 +23,15 @@ const SHORTCUT_MAP: Record<string, NavSection> = {
 };
 
 export function App() {
-  const { activeSection, setActiveSection, appInfo, setAppInfo, dbError, setDbError } =
-    useAppStore();
+  const {
+    activeSection,
+    setActiveSection,
+    appInfo,
+    setAppInfo,
+    dbError,
+    setDbError,
+    setPendingVoiceCommand,
+  } = useAppStore();
   const [loading, setLoading] = useState(true);
   const [resetting, setResetting] = useState(false);
 
@@ -81,21 +88,38 @@ export function App() {
       .catch(() => {});
 
     let unlistenVoice: (() => void) | undefined;
+    let unlistenVoiceCmd: (() => void) | undefined;
     void events
       .onVoiceEvent((ev) => {
         setVoiceState(ev.state);
         if (ev.transcript) setVoiceTranscript(ev.transcript);
         if (ev.message !== undefined) setVoiceMessage(ev.message);
+        if (ev.kind === "wake_word_detected" || ev.kind === "command_transcribed") {
+          setActiveSection("chat");
+        }
       })
       .then((fn) => {
         unlistenVoice = fn;
+      });
+    void events
+      .onVoiceCommand((ev) => {
+        setActiveSection("chat");
+        setPendingVoiceCommand({
+          conversation_id: ev.conversation_id,
+          transcript: ev.transcript,
+          seq: Date.now(),
+        });
+      })
+      .then((fn) => {
+        unlistenVoiceCmd = fn;
       });
 
     return () => {
       clearInterval(timer);
       unlistenVoice?.();
+      unlistenVoiceCmd?.();
     };
-  }, [appInfo?.setup_complete]);
+  }, [appInfo?.setup_complete, setActiveSection, setPendingVoiceCommand]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
