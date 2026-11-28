@@ -1,0 +1,23 @@
+import { create } from "zustand";
+import type { AppInfo } from "../bindings/AppInfo";
+import type { AppError } from "../bindings/AppError";
+
+export type NavSection = "chat" | "calendar" | "mail" | "projects" | "settings";
+
+interface AppStoreState {
+  activeSection: NavSection;
+  setActiveSection: (section: NavSection) => void;
+  appInfo: AppInfo | null;
+  setAppInfo: (info: AppInfo | null) => void;
+  dbError: AppError | null;
+  setDbError: (err: AppError | null) => void;
+}
+
+export const useAppStore = create<AppStoreState>((set) => ({
+  activeSection: "chat",
+  setActiveSection: (activeSection) => set({ activeSection }),
+  appInfo: null,
+  setAppInfo: (appInfo) => set({ appInfo }),
+  dbError: null,
+  setDbError: (dbError) => set({ dbError }),
+}));

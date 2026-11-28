@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "thoughts": [],
+  "pinnedFiles": [
+    {
+      "path": "/home/voldemort/igris/PLAN.md",
+      "pinnedBy": "auto:spec",
+      "note": "Spec: PLAN.md",
+      "pinnedAt": 1795883612481,
+      "auto": "spec",
+      "role": "spec"
+    },
+    {
+      "path": "/home/voldemort/igris/README.md",
+      "pinnedBy": "auto:spec",
+      "note": "Project README",
+      "pinnedAt": 1795883612481,
+      "auto": "spec",
+      "role": "spec"
+    }
+  ],
+  "skills": [],
+  "updatedAt": 1795883612481
+}
