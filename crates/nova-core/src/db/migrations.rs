@@ -156,6 +156,18 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         );
         "#,
     ),
+    (
+        5,
+        r#"
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            template TEXT NOT NULL,
+            rel_path TEXT NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    ),
 ];
 
 /// Runs all pending migrations inside individual transactions.

@@ -3,6 +3,7 @@ import type { InstallProgressEvent } from "../bindings/InstallProgressEvent";
 import type { PullProgressEvent } from "../bindings/PullProgressEvent";
 import type { ChatEvent } from "../bindings/ChatEvent";
 import type { DueReminder } from "../bindings/DueReminder";
+import type { ProjectCommandOutputEvent } from "../bindings/ProjectCommandOutputEvent";
 
 export const events = {
   onInstallProgress: (cb: (ev: InstallProgressEvent) => void): Promise<UnlistenFn> =>
@@ -13,4 +14,8 @@ export const events = {
     listen<ChatEvent>("chat://event", (e) => cb(e.payload)),
   onCalendarReminder: (cb: (ev: DueReminder) => void): Promise<UnlistenFn> =>
     listen<DueReminder>("calendar://reminder", (e) => cb(e.payload)),
+  onProjectCommandOutput: (
+    cb: (ev: ProjectCommandOutputEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<ProjectCommandOutputEvent>("projects://command-output", (e) => cb(e.payload)),
 };

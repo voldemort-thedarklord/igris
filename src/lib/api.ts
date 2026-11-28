@@ -21,6 +21,8 @@ import type { MailMessageSummary } from "../bindings/MailMessageSummary";
 import type { MailMessageDetail } from "../bindings/MailMessageDetail";
 import type { MailDraft } from "../bindings/MailDraft";
 import type { SendMailInput } from "../bindings/SendMailInput";
+import type { ProjectRecord } from "../bindings/ProjectRecord";
+import type { ProjectFileEntry } from "../bindings/ProjectFileEntry";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -119,4 +121,23 @@ export const api = {
     inReplyTo?: string | null;
   }) => invoke<MailDraft>("save_mail_draft", args),
   deleteMailDraft: (id: string) => invoke<void>("delete_mail_draft", { id }),
+
+  // Projects (M6)
+  getWorkspaceDir: () => invoke<string>("get_workspace_dir"),
+  setWorkspaceDir: (path: string) => invoke<string>("set_workspace_dir", { path }),
+  listProjects: () => invoke<ProjectRecord[]>("list_projects"),
+  createProject: (name: string, template: string) =>
+    invoke<ProjectRecord>("create_project", { name, template }),
+  deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
+  listProjectFiles: (projectId: string) =>
+    invoke<ProjectFileEntry[]>("list_project_files", { projectId }),
+  readProjectFile: (projectId: string, path: string) =>
+    invoke<string>("read_project_file", { projectId, path }),
+  writeProjectFile: (projectId: string, path: string, content: string) =>
+    invoke<void>("write_project_file", { projectId, path, content }),
+  runProjectCommand: (projectId: string, command: string) =>
+    invoke<number | null>("run_project_command", { projectId, command }),
+  stopProjectCommand: (projectId: string) =>
+    invoke<void>("stop_project_command", { projectId }),
+  startPreview: (projectId: string) => invoke<string>("start_preview", { projectId }),
 };

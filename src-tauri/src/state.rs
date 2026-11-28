@@ -5,10 +5,14 @@ use std::sync::{Arc, RwLock};
 use nova_core::agent::approval::ApprovalDecisionPayload;
 use nova_core::agent::tools::{register_core_tools, ToolContext, ToolRegistry};
 use nova_core::calendar::tools::register_calendar_tools;
-use nova_core::mail::tools::register_mail_tools;
 use nova_core::db::{reset_corrupt_database, Database};
 use nova_core::error::{AppError, AppResult, ErrorKind};
+use nova_core::mail::tools::register_mail_tools;
+use nova_core::projects::commands::ProjectProcessManager;
+use nova_core::projects::preview_server::StaticPreviewManager;
+use nova_core::projects::tools::register_project_tools;
 use nova_core::secrets::{KeyringStore, SecretStore};
+use nova_core::settings::get_setting_string;
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing_appender::non_blocking::WorkerGuard;
 
@@ -23,6 +27,8 @@ pub struct AppState {
     pub pull_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub chat_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
+    pub proc_mgr: Arc<ProjectProcessManager>,
+    pub preview_mgr: Arc<StaticPreviewManager>,
     pub _log_guard: Option<WorkerGuard>,
 }
 
@@ -52,6 +58,8 @@ impl AppState {
             pull_cancel: Arc::new(Mutex::new(None)),
             chat_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            proc_mgr: Arc::new(ProjectProcessManager::new()),
+            preview_mgr: Arc::new(StaticPreviewManager::new()),
             _log_guard: log_guard,
         }
     }
@@ -86,11 +94,20 @@ impl AppState {
         Ok(())
     }
 
-    pub fn build_tool_context(&self, db: Database, workspace_dir: Option<PathBuf>) -> ToolContext {
+    /// Reads the configured `workspace_dir` setting or falls back to `<Documents>/Nova Projects`.
+    pub fn workspace_dir(&self, db: &Database) -> AppResult<PathBuf> {
+        let configured = get_setting_string(db, "workspace_dir")?;
+        Ok(configured
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.default_workspace_dir.clone()))
+    }
+
+    pub fn build_tool_context(&self, db: Database, workspace_dir: PathBuf) -> ToolContext {
         ToolContext {
             db,
             secrets: self.secrets.clone(),
-            workspace_dir: Some(workspace_dir.unwrap_or_else(|| self.default_workspace_dir.clone())),
+            workspace_dir: Some(workspace_dir),
         }
     }
 
@@ -99,6 +116,7 @@ impl AppState {
         register_core_tools(&mut reg);
         register_calendar_tools(&mut reg);
         register_mail_tools(&mut reg);
+        register_project_tools(&mut reg, self.proc_mgr.clone(), self.preview_mgr.clone());
         reg
     }
 }

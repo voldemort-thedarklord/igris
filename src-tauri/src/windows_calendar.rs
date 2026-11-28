@@ -5,7 +5,8 @@ use nova_core::db::Database;
 pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
     use chrono::Utc;
     use nova_core::calendar::{
-        create_event, list_raw_events, set_event_external_uid, EventInput,
+        create_event, find_event_by_external_uid, list_raw_events, set_event_external_uid,
+        update_event, EventInput,
     };
     use windows::ApplicationModel::Appointments::{
         Appointment, AppointmentManager, AppointmentStoreAccessType,
@@ -78,7 +79,10 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
 
     let mut pushed = 0usize;
     if let Ok(events) = list_raw_events(db) {
-        for ev in events.into_iter().filter(|e| e.source == "local") {
+        for ev in events
+            .into_iter()
+            .filter(|e| e.source == "local" && e.external_uid.is_none())
+        {
             if let Ok(appt) = Appointment::new() {
                 let _ = appt.SetSubject(&ev.title.clone().into());
                 let _ = appt.SetDetails(&ev.notes.clone().into());
@@ -149,7 +153,13 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
                             reminders: vec![15],
                             rrule: None,
                         };
-                        if create_event(db, input, "windows", Some(&uid)).is_ok() {
+                        if let Ok(Some(existing)) =
+                            find_event_by_external_uid(db, "windows", &uid)
+                        {
+                            if update_event(db, &existing.id, input).is_ok() {
+                                pulled += 1;
+                            }
+                        } else if create_event(db, input, "windows", Some(&uid)).is_ok() {
                             pulled += 1;
                         }
                     }

@@ -282,6 +282,25 @@ pub fn import_ics_str(db: &Database, ics_content: &str, source: &str) -> AppResu
     Ok(imported)
 }
 
+pub fn find_event_by_external_uid(
+    db: &Database,
+    source: &str,
+    external_uid: &str,
+) -> AppResult<Option<CalendarEvent>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, notes, start_ts, end_ts, all_day, color, reminders, rrule, source, external_uid, created_at, updated_at
+             FROM events WHERE source = ?1 AND external_uid = ?2 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![source, external_uid])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(row_to_event(r)?))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
 pub fn set_event_external_uid(
     db: &Database,
     id: &str,

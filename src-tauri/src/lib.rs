@@ -3,12 +3,12 @@ pub mod logging;
 pub mod state;
 pub mod windows_calendar;
 
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -123,7 +123,26 @@ pub fn run() {
             commands::mail::list_mail_drafts,
             commands::mail::save_mail_draft,
             commands::mail::delete_mail_draft,
+            commands::projects::get_workspace_dir,
+            commands::projects::set_workspace_dir,
+            commands::projects::list_projects,
+            commands::projects::create_project,
+            commands::projects::delete_project,
+            commands::projects::list_project_files,
+            commands::projects::read_project_file,
+            commands::projects::write_project_file,
+            commands::projects::run_project_command,
+            commands::projects::stop_project_command,
+            commands::projects::start_preview,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Nova");
+        .build(tauri::generate_context!())
+        .expect("error while building Nova");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<state::AppState>();
+            tauri::async_runtime::block_on(state.proc_mgr.stop_all());
+            state.preview_mgr.stop_all();
+        }
+    });
 }

@@ -4,6 +4,7 @@ import { SetupWizard } from "./features/setup/SetupWizard";
 import { ChatView } from "./features/chat/ChatView";
 import { CalendarView } from "./features/calendar/CalendarView";
 import { MailView } from "./features/mail/MailView";
+import { ProjectsView } from "./features/projects/ProjectsView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { api, normalizeError } from "./lib/api";
 import { useAppStore, type NavSection } from "./lib/store";
@@ -16,17 +17,6 @@ const SHORTCUT_MAP: Record<string, NavSection> = {
   "4": "projects",
   "5": "settings",
 };
-
-function SectionPlaceholder({ title, description }: { title: string; description: string }) {
-  return (
-    <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-      <div className="max-w-md rounded-2xl border border-border bg-surface p-8">
-        <h1 className="text-lg font-medium text-text">{title}</h1>
-        <p className="mt-2 text-sm text-muted">{description}</p>
-      </div>
-    </div>
-  );
-}
 
 export function App() {
   const { activeSection, setActiveSection, appInfo, setAppInfo, dbError, setDbError } =
@@ -119,12 +109,7 @@ export function App() {
         )}
         {activeSection === "calendar" && <CalendarView />}
         {activeSection === "mail" && <MailView />}
-        {activeSection === "projects" && (
-          <SectionPlaceholder
-            title="Projects"
-            description="Sandboxed web project builder and live preview."
-          />
-        )}
+        {activeSection === "projects" && <ProjectsView />}
         {activeSection === "settings" && appInfo && (
           <SettingsView appInfo={appInfo} onRefreshAppInfo={loadInfo} />
         )}

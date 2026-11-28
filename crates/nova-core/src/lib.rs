@@ -9,5 +9,6 @@ pub mod memory;
 pub mod models_catalog;
 pub mod notes;
 pub mod ollama;
+pub mod projects;
 pub mod secrets;
 pub mod settings;

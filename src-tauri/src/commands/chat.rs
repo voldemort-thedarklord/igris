@@ -94,10 +94,14 @@ pub async fn send_chat_message(
 
     let db = state.require_db()?;
     let db_for_settings = db.clone();
-    let (active_model, ollama_url, workspace_setting) = tokio::task::spawn_blocking(move || {
+    let default_ws = state.default_workspace_dir.clone();
+    let (active_model, ollama_url, workspace_dir) = tokio::task::spawn_blocking(move || {
         let model = get_setting_string(&db_for_settings, "active_model")?;
         let url = get_setting_string(&db_for_settings, "ollama_url")?;
-        let ws = get_setting_string(&db_for_settings, "workspace_dir")?;
+        let ws = get_setting_string(&db_for_settings, "workspace_dir")?
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or(default_ws);
         Ok::<_, AppError>((model, url, ws))
     })
     .await
@@ -108,7 +112,7 @@ pub async fn send_chat_message(
     })?;
 
     let client = OllamaClient::new(ollama_url);
-    let ctx = state.build_tool_context(db, workspace_setting.map(std::path::PathBuf::from));
+    let ctx = state.build_tool_context(db, workspace_dir);
     let registry = state.build_tool_registry();
     let gate = TauriApprovalGate {
         pending: state.pending_approvals.clone(),
