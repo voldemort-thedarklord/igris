@@ -30,7 +30,7 @@ export function Sidebar({ active, onSelect }: SidebarProps) {
       <div className="flex flex-col items-center gap-6">
         <div
           className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent/15 text-accent"
-          title="Nova"
+          title="Igris"
         >
           <Sparkles className="h-4 w-4" />
         </div>

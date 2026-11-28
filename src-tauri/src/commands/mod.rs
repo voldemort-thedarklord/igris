@@ -6,3 +6,4 @@ pub mod projects;
 pub mod settings;
 pub mod setup;
 pub mod system;
+pub mod voice;

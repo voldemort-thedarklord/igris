@@ -2,16 +2,20 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use nova_core::agent::approval::ApprovalDecisionPayload;
-use nova_core::agent::tools::{register_core_tools, ToolContext, ToolRegistry};
-use nova_core::calendar::tools::register_calendar_tools;
-use nova_core::db::{reset_corrupt_database, Database};
-use nova_core::error::{AppError, AppResult, ErrorKind};
-use nova_core::mail::tools::register_mail_tools;
-use nova_core::projects::commands::ProjectProcessManager;
-use nova_core::projects::preview_server::StaticPreviewManager;
-use nova_core::projects::tools::register_project_tools;
-use nova_core::secrets::{KeyringStore, SecretStore};
+use igris_core::agent::approval::ApprovalDecisionPayload;
+use igris_core::agent::tools::{register_core_tools, ToolContext, ToolRegistry};
+use igris_core::calendar::tools::register_calendar_tools;
+use igris_core::db::{reset_corrupt_database, Database};
+use igris_core::error::{AppError, AppResult, ErrorKind};
+use igris_core::mail::tools::register_mail_tools;
+use igris_core::projects::commands::ProjectProcessManager;
+use igris_core::projects::preview_server::StaticPreviewManager;
+use igris_core::projects::tools::register_project_tools;
+use igris_core::secrets::{KeyringStore, SecretStore};
+use igris_core::settings::get_setting;
+use igris_core::voice::engine::VoiceController;
+use igris_core::voice::tts::SpeechSynthesizer;
+use igris_core::voice::VoiceConfig;
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing_appender::non_blocking::WorkerGuard;
 
@@ -22,12 +26,17 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub db_path: PathBuf,
     pub log_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub default_workspace_dir: PathBuf,
     pub pull_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pub voice_download_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub chat_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
     pub proc_mgr: Arc<ProjectProcessManager>,
     pub preview_mgr: Arc<StaticPreviewManager>,
+    pub voice_ctrl: Arc<VoiceController>,
+    pub tts: Arc<SpeechSynthesizer>,
+    pub active_voice_conversation_id: Arc<Mutex<Option<String>>>,
     pub _log_guard: Option<WorkerGuard>,
 }
 
@@ -35,7 +44,9 @@ impl AppState {
     pub fn init(
         db_path: PathBuf,
         log_dir: PathBuf,
+        models_dir: PathBuf,
         default_workspace_dir: PathBuf,
+        voice_ctrl: Arc<VoiceController>,
         log_guard: Option<WorkerGuard>,
     ) -> Self {
         let secrets: Arc<dyn SecretStore> = Arc::new(KeyringStore);
@@ -53,12 +64,17 @@ impl AppState {
             secrets,
             db_path,
             log_dir,
+            models_dir,
             default_workspace_dir,
             pull_cancel: Arc::new(Mutex::new(None)),
+            voice_download_cancel: Arc::new(Mutex::new(None)),
             chat_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             proc_mgr: Arc::new(ProjectProcessManager::new()),
             preview_mgr: Arc::new(StaticPreviewManager::new()),
+            voice_ctrl,
+            tts: Arc::new(SpeechSynthesizer::new()),
+            active_voice_conversation_id: Arc::new(Mutex::new(None)),
             _log_guard: log_guard,
         }
     }
@@ -109,4 +125,12 @@ impl AppState {
         register_project_tools(&mut reg, self.proc_mgr.clone(), self.preview_mgr.clone());
         reg
     }
+}
+
+pub fn load_voice_config_sync(db: &Database) -> VoiceConfig {
+    get_setting(db, "voice_config")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<VoiceConfig>(v).ok())
+        .unwrap_or_default()
 }

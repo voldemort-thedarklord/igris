@@ -1,18 +1,18 @@
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
-use nova_core::error::AppError;
-use nova_core::hardware::{detect_hardware, HardwareInfo};
-use nova_core::models_catalog::{
+use igris_core::error::AppError;
+use igris_core::hardware::{detect_hardware, HardwareInfo};
+use igris_core::models_catalog::{
     check_disk_for_tag, model_catalog, pick_tier, CatalogModel, DiskCheckResult,
     ModelRecommendation,
 };
-use nova_core::ollama::client::OllamaClient;
-use nova_core::ollama::installer::{install_ollama_windows, start_ollama_server};
-use nova_core::ollama::types::{
+use igris_core::ollama::client::OllamaClient;
+use igris_core::ollama::installer::{install_ollama_windows, start_ollama_server};
+use igris_core::ollama::types::{
     InstallProgressEvent, InstalledModel, OllamaStatus, PullProgressEvent,
 };
-use nova_core::settings::{get_setting_string, set_setting};
+use igris_core::settings::{get_setting_string, set_setting};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;

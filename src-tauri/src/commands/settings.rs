@@ -1,5 +1,5 @@
-use nova_core::error::AppError;
-use nova_core::settings;
+use igris_core::error::AppError;
+use igris_core::settings;
 use serde_json::Value;
 use tauri::State;
 

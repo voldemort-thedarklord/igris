@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, Send, Square, Trash2 } from "lucide-react";
+import { Mic, Plus, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
 import { Markdown } from "../../components/Markdown";
@@ -7,12 +7,15 @@ import { ToolStep, type ToolStepData } from "../../components/ToolStep";
 import { ApprovalCard, type PendingApproval } from "../../components/ApprovalCard";
 import type { Conversation } from "../../bindings/Conversation";
 import type { ChatMessage } from "../../bindings/ChatMessage";
+import type { VoiceState } from "../../bindings/VoiceState";
 
 interface ChatViewProps {
   activeModel: string | null;
+  voiceState: VoiceState;
+  onOpenVoiceSettings: () => void;
 }
 
-export function ChatView({ activeModel }: ChatViewProps) {
+export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatViewProps) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -21,10 +24,14 @@ export function ChatView({ activeModel }: ChatViewProps) {
   const [streamingText, setStreamingText] = useState("");
   const [liveSteps, setLiveSteps] = useState<ToolStepData[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [autoSpeak, setAutoSpeak] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
+  const autoSpeakRef = useRef(false);
+  autoSpeakRef.current = autoSpeak;
+  const streamingBufRef = useRef("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadConversations = async (selectFirst = false) => {
@@ -42,6 +49,10 @@ export function ChatView({ activeModel }: ChatViewProps) {
 
   useEffect(() => {
     void loadConversations(true);
+    void api
+      .getVoiceConfig()
+      .then((cfg) => setAutoSpeak(cfg.tts_enabled))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -57,16 +68,38 @@ export function ChatView({ activeModel }: ChatViewProps) {
   }, [messages, streamingText, liveSteps, pendingApproval]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenChat: (() => void) | undefined;
+    let unlistenVoiceCmd: (() => void) | undefined;
+
+    void events
+      .onVoiceCommand((ev) => {
+        setActiveId(ev.conversation_id);
+        activeIdRef.current = ev.conversation_id;
+        setStreaming(true);
+        setStreamingText("");
+        streamingBufRef.current = "";
+        setLiveSteps([]);
+        setPendingApproval(null);
+        void loadConversations(false);
+        void loadMessages(ev.conversation_id);
+      })
+      .then((fn) => {
+        unlistenVoiceCmd = fn;
+      });
+
     void events
       .onChatEvent((ev) => {
         if (ev.conversation_id !== activeIdRef.current) return;
 
         switch (ev.kind) {
           case "token":
-            if (ev.delta) setStreamingText((prev) => prev + ev.delta);
+            if (ev.delta) {
+              streamingBufRef.current += ev.delta;
+              setStreamingText((prev) => prev + ev.delta);
+            }
             break;
           case "reset_content":
+            streamingBufRef.current = "";
             setStreamingText("");
             break;
           case "tool_start":
@@ -119,22 +152,31 @@ export function ChatView({ activeModel }: ChatViewProps) {
             setStreaming(false);
             setPendingApproval(null);
             break;
-          case "done":
+          case "done": {
             setStreaming(false);
             setStreamingText("");
             setLiveSteps([]);
             setPendingApproval(null);
+            const finalText = streamingBufRef.current;
+            streamingBufRef.current = "";
             if (activeIdRef.current) {
               void loadMessages(activeIdRef.current);
               void loadConversations(false);
             }
+            if (autoSpeakRef.current && finalText.trim()) {
+              void api.speakText(finalText).catch(() => {});
+            }
             break;
+          }
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenChat = fn;
       });
-    return () => unlisten?.();
+    return () => {
+      unlistenChat?.();
+      unlistenVoiceCmd?.();
+    };
   }, []);
 
   const handleNewChat = async () => {
@@ -176,10 +218,10 @@ export function ChatView({ activeModel }: ChatViewProps) {
     setInput("");
     setStreaming(true);
     setStreamingText("");
+    streamingBufRef.current = "";
     setLiveSteps([]);
     setPendingApproval(null);
 
-    // Optimistic local user message until done reloads persisted thread
     setMessages((prev) => [
       ...prev,
       {
@@ -199,6 +241,25 @@ export function ChatView({ activeModel }: ChatViewProps) {
     } catch (err) {
       setError(normalizeError(err).message);
       setStreaming(false);
+    }
+  };
+
+  const handleMicToggle = async () => {
+    setError(null);
+    if (voiceState === "ListeningCommand") {
+      await api.stopVoiceListening();
+      return;
+    }
+    try {
+      const models = await api.listWhisperModels();
+      if (!models.some((m) => m.installed)) {
+        setError("No local Whisper speech model installed yet. Opening Voice Settings...");
+        onOpenVoiceSettings();
+        return;
+      }
+      await api.startVoiceListening();
+    } catch (err) {
+      setError(normalizeError(err).message);
     }
   };
 
@@ -229,7 +290,6 @@ export function ChatView({ activeModel }: ChatViewProps) {
     }
   };
 
-  // Group persisted tool results by matching sequence after assistant tool_calls
   const renderedMessages = messages.filter((m) => m.role !== "system");
 
   return (
@@ -290,8 +350,31 @@ export function ChatView({ activeModel }: ChatViewProps) {
           <div className="text-xs font-medium text-text">
             {conversations.find((c) => c.id === activeId)?.title ?? "New Chat"}
           </div>
-          <div className="rounded-full border border-border bg-surface px-3 py-1 text-[11px] text-muted">
-            Model: <span className="text-text">{activeModel ?? "None"}</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !autoSpeak;
+                setAutoSpeak(next);
+                if (!next) void api.stopSpeaking();
+              }}
+              title="Toggle auto-speak replies"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] ${
+                autoSpeak
+                  ? "border-accent/50 bg-accent/15 text-accent"
+                  : "border-border bg-surface text-muted hover:text-text"
+              }`}
+            >
+              {autoSpeak ? (
+                <Volume2 className="h-3 w-3" />
+              ) : (
+                <VolumeX className="h-3 w-3" />
+              )}
+              TTS {autoSpeak ? "On" : "Off"}
+            </button>
+            <div className="rounded-full border border-border bg-surface px-3 py-1 text-[11px] text-muted">
+              Model: <span className="text-text">{activeModel ?? "None"}</span>
+            </div>
           </div>
         </header>
 
@@ -299,9 +382,10 @@ export function ChatView({ activeModel }: ChatViewProps) {
           <div className="mx-auto max-w-3xl space-y-4">
             {renderedMessages.length === 0 && !streaming && (
               <div className="py-16 text-center">
-                <h2 className="text-base font-medium text-text">Ask Nova anything</h2>
+                <h2 className="text-base font-medium text-text">Ask Igris anything</h2>
                 <p className="mt-1 text-xs text-muted">
-                  100% local via Ollama. Side-effecting actions always pause for your approval.
+                  Type below, click the mic, or say &ldquo;Hey Igris&rdquo; when background wake
+                  word is enabled.
                 </p>
               </div>
             )}
@@ -332,7 +416,7 @@ export function ChatView({ activeModel }: ChatViewProps) {
                 );
               }
               return (
-                <div key={msg.id} className="space-y-1.5">
+                <div key={msg.id} className="group space-y-1.5">
                   {msg.tool_calls?.map((tc, i) => (
                     <ToolStep
                       key={`${msg.id}-tc-${i}`}
@@ -344,7 +428,19 @@ export function ChatView({ activeModel }: ChatViewProps) {
                       }}
                     />
                   ))}
-                  {msg.content && <Markdown content={msg.content} />}
+                  {msg.content && (
+                    <div className="relative">
+                      <Markdown content={msg.content} />
+                      <button
+                        type="button"
+                        aria-label="Speak reply"
+                        onClick={() => void api.speakText(msg.content)}
+                        className="mt-1 inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-surface-2 hover:text-text"
+                      >
+                        <Volume2 className="h-3 w-3" /> Read aloud
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -378,6 +474,22 @@ export function ChatView({ activeModel }: ChatViewProps) {
 
         <div className="border-t border-border bg-bg p-4">
           <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-border bg-surface p-2">
+            <button
+              type="button"
+              aria-label={
+                voiceState === "ListeningCommand" ? "Stop listening" : "Voice input"
+              }
+              onClick={() => void handleMicToggle()}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                voiceState === "ListeningCommand"
+                  ? "bg-red-500/20 text-red-300 animate-pulse"
+                  : "bg-surface-2 text-muted hover:text-accent"
+              }`}
+              title="Speak to Igris"
+            >
+              <Mic className="h-4 w-4" />
+            </button>
+
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -387,7 +499,7 @@ export function ChatView({ activeModel }: ChatViewProps) {
                   void handleSend();
                 }
               }}
-              placeholder="Message Nova... (Enter to send, Shift+Enter for newline)"
+              placeholder="Message Igris... (Enter to send, Shift+Enter for newline)"
               rows={2}
               className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text placeholder:text-muted/60 focus:outline-none"
             />

@@ -1,22 +1,22 @@
-use nova_core::error::AppError;
-use nova_core::projects::commands::ProjectCommandOutputEvent;
-use nova_core::projects::sandbox::resolve_sandboxed;
-use nova_core::projects::templates::{
+use igris_core::error::AppError;
+use igris_core::projects::commands::ProjectCommandOutputEvent;
+use igris_core::projects::sandbox::resolve_sandboxed;
+use igris_core::projects::templates::{
     create_project_from_template, delete_project_record, find_project, list_project_files as core_list_files,
     list_projects as core_list_projects, read_project_file as core_read_file,
     write_project_file as core_write_file, ProjectFileEntry, ProjectRecord, ProjectTemplate,
 };
-use nova_core::settings::set_setting;
+use igris_core::settings::set_setting;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
 
-async fn resolve_ws(state: &AppState) -> Result<(nova_core::db::Database, std::path::PathBuf), AppError> {
+async fn resolve_ws(state: &AppState) -> Result<(igris_core::db::Database, std::path::PathBuf), AppError> {
     let db = state.require_db()?;
     let db_c = db.clone();
     let default_ws = state.default_workspace_dir.clone();
     let ws = tokio::task::spawn_blocking(move || {
-        nova_core::settings::get_setting_string(&db_c, "workspace_dir")?
+        igris_core::settings::get_setting_string(&db_c, "workspace_dir")?
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .ok_or(())

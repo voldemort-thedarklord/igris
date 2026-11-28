@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Nova",
+  "productName": "Igris",
   "version": "0.1.0",
-  "identifier": "app.nova.assistant",
+  "identifier": "app.igris.assistant",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Nova",
+        "title": "Igris",
         "width": 1220,
         "height": 780,
         "minWidth": 860,

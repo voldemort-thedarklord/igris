@@ -1,9 +1,9 @@
 [workspace]
-members = ["src-tauri", "crates/nova-core"]
+members = ["src-tauri", "crates/igris-core"]
 resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["Nova Contributors"]
+authors = ["Igris Contributors"]
 license = "MIT"

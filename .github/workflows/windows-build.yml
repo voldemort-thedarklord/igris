@@ -22,13 +22,17 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure Strawberry Perl is first on PATH (for SQLCipher vendored OpenSSL)
+      - name: Ensure Strawberry Perl & LLVM are on PATH (for SQLCipher + whisper-rs)
         shell: pwsh
         run: |
           if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
             choco install strawberryperl -y --no-progress
           }
           "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          "CMAKE_POLICY_VERSION_MINIMUM=3.5" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Cache Cargo
         uses: actions/cache@v4
@@ -48,7 +52,7 @@ jobs:
         run: npm run typecheck && npm test -- --run
 
       - name: Rust core unit tests
-        run: cargo test -p nova-core
+        run: cargo test -p igris-core
 
       - name: Build Windows MSI and NSIS installers
         run: npm run tauri build
@@ -56,7 +60,7 @@ jobs:
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nova-windows-installers
+          name: igris-windows-installers
           path: |
             target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe

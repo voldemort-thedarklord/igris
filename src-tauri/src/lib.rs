@@ -4,8 +4,21 @@ pub mod state;
 pub mod tray;
 pub mod windows_calendar;
 
+use std::sync::Arc;
+
+use igris_core::chat_store::{create_conversation, list_conversations};
+use igris_core::voice::engine::VoiceController;
+use igris_core::voice::stt::whisper_model_catalog;
+use igris_core::voice::VoiceEvent;
+use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
+
+#[derive(Debug, Clone, Serialize)]
+struct VoiceCommandDispatch {
+    conversation_id: String,
+    transcript: String,
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -35,17 +48,106 @@ pub fn run() {
                 .path()
                 .app_log_dir()
                 .unwrap_or_else(|_| data_dir.join("logs"));
+            let models_dir = data_dir.join("models").join("whisper");
             let default_workspace_dir = app
                 .path()
                 .document_dir()
                 .unwrap_or_else(|_| data_dir.clone())
-                .join("Nova Projects");
-            let db_path = data_dir.join("nova.db");
+                .join("Igris Projects");
+            let db_path = data_dir.join("igris.db");
 
             let log_guard = logging::init_logging(&log_dir);
-            tracing::info!(db = %db_path.display(), "Starting Nova");
+            tracing::info!(db = %db_path.display(), "Starting Igris");
 
-            let state = state::AppState::init(db_path, log_dir, default_workspace_dir, log_guard);
+            let app_for_voice = app.handle().clone();
+            let sink = Arc::new(move |ev: VoiceEvent| {
+                let _ = app_for_voice.emit("voice://event", &ev);
+                if ev.kind == "command_transcribed" {
+                    if let Some(transcript) = ev.transcript.clone() {
+                        let app_bg = app_for_voice.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = app_bg.state::<state::AppState>();
+                            let Ok(db) = st.require_db() else {
+                                return;
+                            };
+                            let db_c = db.clone();
+                            let vcfg = tokio::task::spawn_blocking(move || {
+                                state::load_voice_config_sync(&db_c)
+                            })
+                            .await
+                            .unwrap_or_default();
+
+                            if vcfg.show_window_on_wake {
+                                tray::show_main_window(&app_bg);
+                            }
+
+                            let mut conv_id = st.active_voice_conversation_id.lock().await.clone();
+                            if conv_id.is_none() {
+                                let db_conv = db.clone();
+                                if let Ok(Ok(cid)) = tokio::task::spawn_blocking(move || {
+                                    let existing = list_conversations(&db_conv)?;
+                                    if let Some(first) = existing.into_iter().next() {
+                                        Ok::<_, igris_core::error::AppError>(first.id)
+                                    } else {
+                                        let created =
+                                            create_conversation(&db_conv, Some("Voice Assistant"))?;
+                                        Ok(created.id)
+                                    }
+                                })
+                                .await
+                                {
+                                    *st.active_voice_conversation_id.lock().await = Some(cid.clone());
+                                    conv_id = Some(cid);
+                                }
+                            }
+
+                            if let Some(cid) = conv_id {
+                                let _ = app_bg.emit(
+                                    "voice://command",
+                                    VoiceCommandDispatch {
+                                        conversation_id: cid.clone(),
+                                        transcript: transcript.clone(),
+                                    },
+                                );
+                                if let Err(err) =
+                                    commands::chat::launch_agent_turn(app_bg.clone(), cid, transcript, true)
+                                        .await
+                                {
+                                    tracing::warn!(error = %err.message, "Voice turn failed to start");
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
+            let voice_ctrl = Arc::new(VoiceController::start_with_models_dir(
+                models_dir.clone(),
+                sink,
+            ));
+
+            let state = state::AppState::init(
+                db_path,
+                log_dir,
+                models_dir.clone(),
+                default_workspace_dir,
+                voice_ctrl.clone(),
+                log_guard,
+            );
+
+            // Auto-start background wake-word loop if enabled and model is already installed
+            if let Ok(db) = state.require_db() {
+                let vcfg = state::load_voice_config_sync(&db);
+                if vcfg.wake_enabled {
+                    let installed = whisper_model_catalog(&models_dir)
+                        .into_iter()
+                        .any(|m| m.id == vcfg.whisper_model && m.installed);
+                    if installed {
+                        voice_ctrl.start_wake_loop(vcfg);
+                    }
+                }
+            }
+
             app.manage(state);
 
             if let Err(err) = tray::setup_tray(app.handle()) {
@@ -72,7 +174,7 @@ pub fn run() {
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
                     if let Ok(Ok(due)) = tokio::task::spawn_blocking(move || {
-                        nova_core::calendar::reminders::poll_and_record_due_reminders(&db, now_ts)
+                        igris_core::calendar::reminders::poll_and_record_due_reminders(&db, now_ts)
                     })
                     .await
                     {
@@ -85,7 +187,7 @@ pub fn run() {
                             let _ = app_handle
                                 .notification()
                                 .builder()
-                                .title("Nova Reminder")
+                                .title("Igris Reminder")
                                 .body(&body)
                                 .show();
                             let _ = app_handle.emit("calendar://reminder", r);
@@ -154,9 +256,21 @@ pub fn run() {
             commands::projects::run_project_command,
             commands::projects::stop_project_command,
             commands::projects::start_preview,
+            commands::voice::get_voice_config,
+            commands::voice::set_voice_config,
+            commands::voice::get_voice_state,
+            commands::voice::list_audio_inputs,
+            commands::voice::list_whisper_models,
+            commands::voice::download_whisper_model,
+            commands::voice::cancel_whisper_download,
+            commands::voice::start_voice_listening,
+            commands::voice::stop_voice_listening,
+            commands::voice::speak_text,
+            commands::voice::stop_speaking,
+            commands::voice::toggle_wake_word,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Nova");
+        .expect("error while building Igris");
 
     app.run(|app_handle, event| match event {
         RunEvent::WindowEvent {
@@ -171,6 +285,8 @@ pub fn run() {
         }
         RunEvent::Exit => {
             let state = app_handle.state::<state::AppState>();
+            state.voice_ctrl.stop();
+            state.tts.stop();
             tauri::async_runtime::block_on(state.proc_mgr.stop_all());
             state.preview_mgr.stop_all();
         }

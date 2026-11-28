@@ -23,6 +23,10 @@ import type { MailDraft } from "../bindings/MailDraft";
 import type { SendMailInput } from "../bindings/SendMailInput";
 import type { ProjectRecord } from "../bindings/ProjectRecord";
 import type { ProjectFileEntry } from "../bindings/ProjectFileEntry";
+import type { VoiceConfig } from "../bindings/VoiceConfig";
+import type { VoiceState } from "../bindings/VoiceState";
+import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
+import type { WhisperModelInfo } from "../bindings/WhisperModelInfo";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -140,4 +144,21 @@ export const api = {
   stopProjectCommand: (projectId: string) =>
     invoke<void>("stop_project_command", { projectId }),
   startPreview: (projectId: string) => invoke<string>("start_preview", { projectId }),
+
+  // Voice & Wake Word
+  getVoiceConfig: () => invoke<VoiceConfig>("get_voice_config"),
+  setVoiceConfig: (config: VoiceConfig) =>
+    invoke<VoiceConfig>("set_voice_config", { config }),
+  getVoiceState: () => invoke<VoiceState>("get_voice_state"),
+  listAudioInputs: () => invoke<AudioDeviceInfo[]>("list_audio_inputs"),
+  listWhisperModels: () => invoke<WhisperModelInfo[]>("list_whisper_models"),
+  downloadWhisperModel: (modelId: string) =>
+    invoke<void>("download_whisper_model", { modelId }),
+  cancelWhisperDownload: () => invoke<void>("cancel_whisper_download"),
+  startVoiceListening: () => invoke<void>("start_voice_listening"),
+  stopVoiceListening: () => invoke<void>("stop_voice_listening"),
+  speakText: (text: string) => invoke<void>("speak_text", { text }),
+  stopSpeaking: () => invoke<void>("stop_speaking"),
+  toggleWakeWord: (enabled: boolean) =>
+    invoke<VoiceConfig>("toggle_wake_word", { enabled }),
 };

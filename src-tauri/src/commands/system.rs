@@ -1,5 +1,5 @@
-use nova_core::error::AppError;
-use nova_core::settings::{get_setting_bool, get_setting_string, AppInfo};
+use igris_core::error::AppError;
+use igris_core::settings::{get_setting_bool, get_setting_string, AppInfo};
 use tauri::State;
 
 use crate::state::AppState;
@@ -16,7 +16,7 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, AppErro
     .map_err(|e| AppError::internal(format!("Task join error: {e}")))??;
 
     Ok(AppInfo {
-        name: "Nova".to_string(),
+        name: "Igris".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         db_path: state.db_path.to_string_lossy().to_string(),

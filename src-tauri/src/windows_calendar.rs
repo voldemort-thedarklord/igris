@@ -1,9 +1,9 @@
-use nova_core::calendar::WindowsCalendarSyncStatus;
-use nova_core::db::Database;
+use igris_core::calendar::WindowsCalendarSyncStatus;
+use igris_core::db::Database;
 
 #[cfg(windows)]
 pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
-    use nova_core::calendar::{
+    use igris_core::calendar::{
         create_event, find_event_by_external_uid, list_raw_events, set_event_external_uid,
         update_event, EventInput,
     };
@@ -44,13 +44,13 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
         }
     };
 
-    let mut nova_cal = None;
+    let mut igris_cal = None;
     if let Ok(len) = calendars.Size() {
         for i in 0..len {
             if let Ok(cal) = calendars.GetAt(i) {
                 if let Ok(name) = cal.DisplayName() {
-                    if name == "Nova" {
-                        nova_cal = Some(cal);
+                    if name == "Igris" {
+                        igris_cal = Some(cal);
                         break;
                     }
                 }
@@ -58,10 +58,10 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
         }
     }
 
-    let cal = match nova_cal {
+    let cal = match igris_cal {
         Some(c) => c,
         None => match store
-            .CreateAppointmentCalendarAsync(&HSTRING::from("Nova"))
+            .CreateAppointmentCalendarAsync(&HSTRING::from("Igris"))
             .and_then(|op| op.get())
         {
             Ok(c) => c,
@@ -69,7 +69,7 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
                 return WindowsCalendarSyncStatus {
                     supported: true,
                     available: false,
-                    message: format!("Failed to create Nova Windows calendar: {e}"),
+                    message: format!("Failed to create Igris Windows calendar: {e}"),
                     pushed: 0,
                     pulled: 0,
                 };

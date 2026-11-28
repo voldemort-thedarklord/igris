@@ -3,6 +3,7 @@ import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { Trash2 } from "lucide-react";
 import { api, isTauriRuntime, normalizeError } from "../../lib/api";
 import { ModelsSettings } from "./ModelsSettings";
+import { VoiceSettings } from "./VoiceSettings";
 import type { AppInfo } from "../../bindings/AppInfo";
 import type { MemoryItem } from "../../bindings/MemoryItem";
 
@@ -77,14 +78,16 @@ export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
           onActiveChanged={onRefreshAppInfo}
         />
 
+        <VoiceSettings />
+
         <section className="rounded-2xl border border-border bg-surface p-5 space-y-4">
           <h2 className="text-sm font-medium text-text">Behavior &amp; Safety</h2>
 
           <label className="flex items-center justify-between gap-4 text-xs">
             <div>
-              <div className="text-text">Launch Nova on startup (minimized to tray)</div>
+              <div className="text-text">Launch Igris on startup (minimized to tray)</div>
               <div className="mt-0.5 text-muted">
-                Starts Nova in the background so calendar reminders and quick chat stay ready.
+                Starts Igris in the background so calendar reminders and quick chat stay ready.
               </div>
               {autostartErr && <div className="mt-1 text-red-300">{autostartErr}</div>}
             </div>

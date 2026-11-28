@@ -105,7 +105,7 @@ export function CalendarView() {
   const handleExportIcs = async () => {
     try {
       const path = await saveDialog({
-        defaultPath: "nova-calendar.ics",
+        defaultPath: "igris-calendar.ics",
         filters: [{ name: "iCalendar", extensions: ["ics"] }],
       });
       if (typeof path === "string" && path) {

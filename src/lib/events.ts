@@ -4,6 +4,13 @@ import type { PullProgressEvent } from "../bindings/PullProgressEvent";
 import type { ChatEvent } from "../bindings/ChatEvent";
 import type { DueReminder } from "../bindings/DueReminder";
 import type { ProjectCommandOutputEvent } from "../bindings/ProjectCommandOutputEvent";
+import type { VoiceEvent } from "../bindings/VoiceEvent";
+import type { VoiceModelProgressEvent } from "../bindings/VoiceModelProgressEvent";
+
+export interface VoiceCommandEvent {
+  conversation_id: string;
+  transcript: string;
+}
 
 export const events = {
   onInstallProgress: (cb: (ev: InstallProgressEvent) => void): Promise<UnlistenFn> =>
@@ -18,4 +25,12 @@ export const events = {
     cb: (ev: ProjectCommandOutputEvent) => void
   ): Promise<UnlistenFn> =>
     listen<ProjectCommandOutputEvent>("projects://command-output", (e) => cb(e.payload)),
+  onVoiceEvent: (cb: (ev: VoiceEvent) => void): Promise<UnlistenFn> =>
+    listen<VoiceEvent>("voice://event", (e) => cb(e.payload)),
+  onVoiceModelProgress: (
+    cb: (ev: VoiceModelProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<VoiceModelProgressEvent>("voice://model-progress", (e) => cb(e.payload)),
+  onVoiceCommand: (cb: (ev: VoiceCommandEvent) => void): Promise<UnlistenFn> =>
+    listen<VoiceCommandEvent>("voice://command", (e) => cb(e.payload)),
 };

@@ -1,14 +1,14 @@
-use nova_core::error::AppError;
-use nova_core::mail::imap_client::{sync_inbox_blocking, test_imap_connection};
-use nova_core::mail::smtp::{send_smtp_message, test_smtp_connection};
-use nova_core::mail::store::{
+use igris_core::error::AppError;
+use igris_core::mail::imap_client::{sync_inbox_blocking, test_imap_connection};
+use igris_core::mail::smtp::{send_smtp_message, test_smtp_connection};
+use igris_core::mail::store::{
     delete_mail_account as core_delete_account, delete_mail_draft as core_delete_draft,
     get_mail_account, list_mail_accounts as core_list_accounts, list_mail_drafts as core_list_drafts,
     list_mail_messages as core_list_messages, mail_secret_user, read_mail_detail,
     save_mail_account as core_save_account, save_mail_draft as core_save_draft, MailAccount,
     MailAccountInput, MailDraft, MailMessageDetail, MailMessageSummary, SendMailInput,
 };
-use nova_core::secrets::KEYRING_SERVICE;
+use igris_core::secrets::KEYRING_SERVICE;
 use tauri::State;
 
 use crate::state::AppState;

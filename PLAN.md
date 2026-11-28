@@ -1,10 +1,10 @@
-# Nova — Implementation Plan
+# Igris — Implementation Plan
 
-Nova is a local, privacy-first AI desktop assistant built with Tauri v2 (Rust), React + TypeScript + Vite + Tailwind CSS v4, Ollama, and SQLCipher-encrypted SQLite backed by OS keyring secret storage.
+Igris is a local, privacy-first AI desktop assistant (originally scaffolded as Nova) built with Tauri v2 (Rust), React + TypeScript + Vite + Tailwind CSS v4, Ollama, local voice/wake-word pipelines, and SQLCipher-encrypted SQLite backed by OS keyring secret storage.
 
 ## Architecture & Repository Layout
 
-- `crates/nova-core/`: Pure Rust core crate (Tauri-free) containing:
+- `crates/igris-core/`: Pure Rust core crate (Tauri-free) containing:
   - Encrypted SQLite (`rusqlite` with `bundled-sqlcipher-vendored-openssl`) and versioned migrations
   - Secret store (`keyring` crate on Windows/Linux/macOS + in-memory test double)
   - Hardware detection (`sysinfo`, `nvidia-smi`, Windows CIM fallback) and model tier picker
@@ -14,7 +14,7 @@ Nova is a local, privacy-first AI desktop assistant built with Tauri v2 (Rust), 
   - Mail IMAP/SMTP clients, thread normalization, MIME parsing, and prompt-injection defense
   - Web project workspace sandbox, templates, allow-listed npm runner, and static preview server
   - `ts-rs` bindings exported directly to `src/bindings/`
-- `src-tauri/`: Tauri v2 desktop wrapper (`nova`) with typed IPC commands, structured daily-rolling logging, tray, single-instance, autostart, background reminder worker, and `#[cfg(windows)]` Windows Calendar sync (`AppointmentManager`).
+- `src-tauri/`: Tauri v2 desktop wrapper (`igris`) with typed IPC commands, structured daily-rolling logging, tray, single-instance, autostart, background reminder worker, background wake-word/voice controller, and `#[cfg(windows)]` Windows Calendar sync (`AppointmentManager`).
 - `src/`: React 19 + TypeScript + Tailwind v4 UI with bundled `@fontsource/poppins` font, dark theme (`#0B0B0C`), Zustand state, Markdown + CodeMirror, and Vitest unit tests.
 - `scripts/linux-dev-env.sh`: Rootless Linux dev environment helper for WebKitGTK/libsoup pkg-config setup.
 - `.github/workflows/windows-build.yml`: GitHub Actions workflow for `windows-latest` full test, build, and MSI/NSIS packaging.
@@ -29,9 +29,11 @@ Nova is a local, privacy-first AI desktop assistant built with Tauri v2 (Rust), 
 6. **M6 — Web projects**: Sandboxed workspace (`..`, ADS, reserved names, symlink escape blocked), embedded templates (`html`, `react-vite`, `nextjs`), allow-listed `npm` runner, static + dev server live preview, file tree, CodeMirror editor, project agent tools.
 7. **M7 — Polish & delivery**: System tray (show/hide/quit), close-to-tray, single-instance, autostart (`--minimized`), global Ollama status poll with "Start Ollama", app icons, Windows installer bundle config, CI workflow, comprehensive tests, and final `README.md`.
 
+8. **M8 — Rename to Igris + Background Wake Word & Local Voice Communication**: Rename workspace/crate/bundle identity to `Igris`, add local `cpal` mic capture + adaptive VAD, Whisper (`whisper-rs` / `ggml`) wake-word (`"Hey Igris"`) & speech-to-text, OS-native local TTS with echo suppression, persistent background tray loop, Voice status bar, Settings -> Voice management, and Chat PTT/TTS controls.
+
 ## Verification Strategy
 
-1. `cargo test -p nova-core` runs and passes on Linux after every milestone.
+1. `cargo test -p igris-core` runs and passes on Linux after every milestone.
 2. `npm run typecheck && npm test -- --run && npm run build` runs and passes after every milestone.
 3. Live Tauri app smoke testing on Linux via `scripts/linux-dev-env.sh` + live Ollama (`qwen2.5-coder:3b`) ignored integration tests.
 4. Windows cross-compile check attempt via `cargo-xwin` + NSIS, plus full `windows-latest` CI workflow for native MSI/NSIS builds.

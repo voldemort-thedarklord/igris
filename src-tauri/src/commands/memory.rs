@@ -1,5 +1,5 @@
-use nova_core::error::AppError;
-use nova_core::memory::{
+use igris_core::error::AppError;
+use igris_core::memory::{
     clear_memories as core_clear, delete_memory as core_delete, list_memories as core_list,
     MemoryItem,
 };

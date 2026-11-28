@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { OllamaBanner } from "./components/OllamaBanner";
+import { VoiceBar } from "./components/VoiceBar";
 import { SetupWizard } from "./features/setup/SetupWizard";
 import { ChatView } from "./features/chat/ChatView";
 import { CalendarView } from "./features/calendar/CalendarView";
@@ -8,8 +9,10 @@ import { MailView } from "./features/mail/MailView";
 import { ProjectsView } from "./features/projects/ProjectsView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { api, normalizeError } from "./lib/api";
+import { events } from "./lib/events";
 import { useAppStore, type NavSection } from "./lib/store";
 import type { AppInfo } from "./bindings/AppInfo";
+import type { VoiceState } from "./bindings/VoiceState";
 
 const SHORTCUT_MAP: Record<string, NavSection> = {
   "1": "chat",
@@ -28,6 +31,11 @@ export function App() {
   const [ollamaRunning, setOllamaRunning] = useState(true);
   const [startingOllama, setStartingOllama] = useState(false);
   const [ollamaError, setOllamaError] = useState<string | null>(null);
+
+  const [voiceState, setVoiceState] = useState<VoiceState>("Disabled");
+  const [wakeWord, setWakeWord] = useState("hey igris");
+  const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
+  const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
 
   const loadInfo = async () => {
     setLoading(true);
@@ -62,7 +70,31 @@ export function App() {
     const timer = setInterval(() => {
       void pollOllama();
     }, 10_000);
-    return () => clearInterval(timer);
+
+    void api
+      .getVoiceState()
+      .then(setVoiceState)
+      .catch(() => {});
+    void api
+      .getVoiceConfig()
+      .then((cfg) => setWakeWord(cfg.wake_word))
+      .catch(() => {});
+
+    let unlistenVoice: (() => void) | undefined;
+    void events
+      .onVoiceEvent((ev) => {
+        setVoiceState(ev.state);
+        if (ev.transcript) setVoiceTranscript(ev.transcript);
+        if (ev.message !== undefined) setVoiceMessage(ev.message);
+      })
+      .then((fn) => {
+        unlistenVoice = fn;
+      });
+
+    return () => {
+      clearInterval(timer);
+      unlistenVoice?.();
+    };
   }, [appInfo?.setup_complete]);
 
   useEffect(() => {
@@ -127,7 +159,7 @@ export function App() {
   if (loading && !appInfo) {
     return (
       <main className="flex h-full items-center justify-center bg-bg text-sm text-muted">
-        Starting Nova...
+        Starting Igris...
       </main>
     );
   }
@@ -147,10 +179,24 @@ export function App() {
           error={ollamaError}
           onStart={() => void handleStartOllama()}
         />
+        <VoiceBar
+          state={voiceState}
+          wakeWord={wakeWord}
+          lastTranscript={voiceTranscript}
+          message={voiceMessage}
+          onStopListening={() => void api.stopVoiceListening()}
+          onStopSpeaking={() => void api.stopSpeaking()}
+          onToggleWake={() => void api.toggleWakeWord(false)}
+          onOpenVoiceSettings={() => setActiveSection("settings")}
+        />
 
         <main className="flex-1 overflow-hidden">
           {activeSection === "chat" && (
-            <ChatView activeModel={appInfo?.active_model ?? null} />
+            <ChatView
+              activeModel={appInfo?.active_model ?? null}
+              voiceState={voiceState}
+              onOpenVoiceSettings={() => setActiveSection("settings")}
+            />
           )}
           {activeSection === "calendar" && <CalendarView />}
           {activeSection === "mail" && <MailView />}

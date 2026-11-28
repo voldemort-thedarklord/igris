@@ -195,7 +195,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
             <Sparkles className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold text-text">Welcome to Nova</h1>
+            <h1 className="text-lg font-semibold text-text">Welcome to Igris</h1>
             <p className="text-xs text-muted">Private, local-only AI desktop setup</p>
           </div>
         </div>
@@ -210,7 +210,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
         {step === "welcome" && (
           <div className="space-y-5">
             <p className="text-sm leading-relaxed text-muted">
-              Nova runs completely on your device using Ollama, an encrypted local database, and OS
+              Igris runs completely on your device using Ollama, an encrypted local database, and OS
               credential storage. No prompts, calendar events, emails, or project files leave your
               machine unless you explicitly connect your own mail server.
             </p>
@@ -262,7 +262,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
             {status && !status.cli_installed && platform === "windows" && (
               <div className="rounded-xl border border-border bg-bg p-4 text-xs text-muted space-y-3">
                 <p>
-                  Ollama was not detected. With your permission, Nova can download and silently
+                  Ollama was not detected. With your permission, Igris can download and silently
                   install the official Windows package from <code>ollama.com</code>.
                 </p>
                 <button
@@ -470,7 +470,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
           <div className="space-y-5">
             <div className="flex items-center gap-2.5 text-emerald-400">
               <CheckCircle2 className="h-5 w-5" />
-              <h2 className="text-sm font-medium">Nova is ready</h2>
+              <h2 className="text-sm font-medium">Igris is ready</h2>
             </div>
             <p className="text-xs text-muted">
               Active model set to <code>{activeTag}</code>. You can switch, pull, or remove models
@@ -483,7 +483,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
                 onClick={() => void handleFinish()}
                 className="rounded-xl bg-accent px-5 py-2.5 text-xs font-medium text-bg hover:opacity-90 disabled:opacity-50"
               >
-                Open Nova
+                Open Igris
               </button>
             </div>
           </div>

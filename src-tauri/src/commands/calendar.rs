@@ -1,9 +1,9 @@
-use nova_core::calendar::{
+use igris_core::calendar::{
     create_event as core_create, delete_event as core_delete, export_all_ics, import_ics_str,
     list_local_occurrences as core_list, update_event as core_update, CalendarEvent,
     CalendarOccurrence, EventInput, WindowsCalendarSyncStatus,
 };
-use nova_core::error::AppError;
+use igris_core::error::AppError;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -90,7 +90,7 @@ pub async fn open_in_windows_calendar(
     let ics = tokio::task::spawn_blocking(move || export_all_ics(&db))
         .await
         .map_err(|e| AppError::internal(e.to_string()))??;
-    let path = std::env::temp_dir().join("nova-calendar-export.ics");
+    let path = std::env::temp_dir().join("igris-calendar-export.ics");
     tokio::fs::write(&path, ics).await?;
     app.opener()
         .open_path(path.to_string_lossy().to_string(), None::<&str>)

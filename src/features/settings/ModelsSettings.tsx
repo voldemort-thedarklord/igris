@@ -171,11 +171,11 @@ export function ModelsSettings({ activeModel, onActiveChanged }: ModelsSettingsP
             type="text"
             value={pullTag}
             onChange={(e) => setPullTag(e.target.value)}
-            list="nova-model-catalog"
+            list="igris-model-catalog"
             placeholder="Model tag (e.g. qwen2.5:7b)"
             className="flex-1 rounded-xl border border-border bg-surface-2 px-3 py-2 text-xs text-text"
           />
-          <datalist id="nova-model-catalog">
+          <datalist id="igris-model-catalog">
             {catalog.map((c) => (
               <option key={c.tag} value={c.tag}>
                 {c.label}
