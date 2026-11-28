@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
+import { OllamaBanner } from "./components/OllamaBanner";
 import { SetupWizard } from "./features/setup/SetupWizard";
 import { ChatView } from "./features/chat/ChatView";
 import { CalendarView } from "./features/calendar/CalendarView";
@@ -24,6 +25,10 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [resetting, setResetting] = useState(false);
 
+  const [ollamaRunning, setOllamaRunning] = useState(true);
+  const [startingOllama, setStartingOllama] = useState(false);
+  const [ollamaError, setOllamaError] = useState<string | null>(null);
+
   const loadInfo = async () => {
     setLoading(true);
     try {
@@ -37,9 +42,28 @@ export function App() {
     }
   };
 
+  const pollOllama = async () => {
+    try {
+      const status = await api.checkOllamaStatus();
+      setOllamaRunning(status.server_running);
+      if (status.server_running) setOllamaError(null);
+    } catch {
+      setOllamaRunning(false);
+    }
+  };
+
   useEffect(() => {
     void loadInfo();
   }, []);
+
+  useEffect(() => {
+    if (!appInfo?.setup_complete) return;
+    void pollOllama();
+    const timer = setInterval(() => {
+      void pollOllama();
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [appInfo?.setup_complete]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -61,6 +85,19 @@ export function App() {
       setDbError(normalizeError(err));
     } finally {
       setResetting(false);
+    }
+  };
+
+  const handleStartOllama = async () => {
+    setStartingOllama(true);
+    setOllamaError(null);
+    try {
+      const s = await api.startOllama();
+      setOllamaRunning(s.server_running);
+    } catch (err) {
+      setOllamaError(normalizeError(err).message);
+    } finally {
+      setStartingOllama(false);
     }
   };
 
@@ -103,17 +140,26 @@ export function App() {
     <div className="flex h-full w-full overflow-hidden bg-bg text-text">
       <Sidebar active={activeSection} onSelect={setActiveSection} />
 
-      <main className="flex-1 overflow-hidden">
-        {activeSection === "chat" && (
-          <ChatView activeModel={appInfo?.active_model ?? null} />
-        )}
-        {activeSection === "calendar" && <CalendarView />}
-        {activeSection === "mail" && <MailView />}
-        {activeSection === "projects" && <ProjectsView />}
-        {activeSection === "settings" && appInfo && (
-          <SettingsView appInfo={appInfo} onRefreshAppInfo={loadInfo} />
-        )}
-      </main>
+      <div className="flex flex-1 flex-col overflow-hidden">
+        <OllamaBanner
+          running={ollamaRunning}
+          starting={startingOllama}
+          error={ollamaError}
+          onStart={() => void handleStartOllama()}
+        />
+
+        <main className="flex-1 overflow-hidden">
+          {activeSection === "chat" && (
+            <ChatView activeModel={appInfo?.active_model ?? null} />
+          )}
+          {activeSection === "calendar" && <CalendarView />}
+          {activeSection === "mail" && <MailView />}
+          {activeSection === "projects" && <ProjectsView />}
+          {activeSection === "settings" && appInfo && (
+            <SettingsView appInfo={appInfo} onRefreshAppInfo={loadInfo} />
+          )}
+        </main>
+      </div>
     </div>
   );
 }

@@ -1,14 +1,24 @@
 pub mod commands;
 pub mod logging;
 pub mod state;
+pub mod tray;
 pub mod windows_calendar;
 
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -37,6 +47,16 @@ pub fn run() {
 
             let state = state::AppState::init(db_path, log_dir, default_workspace_dir, log_guard);
             app.manage(state);
+
+            if let Err(err) = tray::setup_tray(app.handle()) {
+                tracing::warn!(error = %err, "Failed to initialize system tray icon");
+            }
+
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
 
             // Background calendar reminder worker (every 30s)
             let app_handle = app.handle().clone();
@@ -138,11 +158,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Nova");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label == "main" => {
+            api.prevent_close();
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.hide();
+            }
+        }
+        RunEvent::Exit => {
             let state = app_handle.state::<state::AppState>();
             tauri::async_runtime::block_on(state.proc_mgr.stop_all());
             state.preview_mgr.stop_all();
         }
+        _ => {}
     });
 }

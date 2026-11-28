@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { Trash2 } from "lucide-react";
-import { api } from "../../lib/api";
+import { api, isTauriRuntime, normalizeError } from "../../lib/api";
 import { ModelsSettings } from "./ModelsSettings";
 import type { AppInfo } from "../../bindings/AppInfo";
 import type { MemoryItem } from "../../bindings/MemoryItem";
@@ -12,6 +13,8 @@ interface SettingsViewProps {
 
 export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
   const [autoApproveLow, setAutoApproveLow] = useState(false);
+  const [autostart, setAutostart] = useState(false);
+  const [autostartErr, setAutostartErr] = useState<string | null>(null);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
 
   const loadSettings = async () => {
@@ -21,6 +24,14 @@ export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
     ]);
     setAutoApproveLow(Boolean(autoVal));
     setMemories(mems);
+
+    if (isTauriRuntime()) {
+      try {
+        setAutostart(await isEnabled());
+      } catch {
+        // Ignore on unsupported sessions
+      }
+    }
   };
 
   useEffect(() => {
@@ -30,6 +41,20 @@ export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
   const toggleAutoApprove = async (next: boolean) => {
     setAutoApproveLow(next);
     await api.setSetting("auto_approve_low_risk", next);
+  };
+
+  const toggleAutostart = async (next: boolean) => {
+    setAutostartErr(null);
+    try {
+      if (next) {
+        await enable();
+      } else {
+        await disable();
+      }
+      setAutostart(next);
+    } catch (err) {
+      setAutostartErr(normalizeError(err).message);
+    }
   };
 
   const handleDeleteMemory = async (id: string) => {
@@ -52,9 +77,26 @@ export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
           onActiveChanged={onRefreshAppInfo}
         />
 
-        <section className="rounded-2xl border border-border bg-surface p-5 space-y-3">
-          <h2 className="text-sm font-medium text-text">Agent Safety</h2>
+        <section className="rounded-2xl border border-border bg-surface p-5 space-y-4">
+          <h2 className="text-sm font-medium text-text">Behavior &amp; Safety</h2>
+
           <label className="flex items-center justify-between gap-4 text-xs">
+            <div>
+              <div className="text-text">Launch Nova on startup (minimized to tray)</div>
+              <div className="mt-0.5 text-muted">
+                Starts Nova in the background so calendar reminders and quick chat stay ready.
+              </div>
+              {autostartErr && <div className="mt-1 text-red-300">{autostartErr}</div>}
+            </div>
+            <input
+              type="checkbox"
+              checked={autostart}
+              onChange={(e) => void toggleAutostart(e.target.checked)}
+              className="h-4 w-4 accent-[#7C9CFF]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-4 border-t border-border pt-4 text-xs">
             <div>
               <div className="text-text">Auto-approve low-risk actions</div>
               <div className="mt-0.5 text-muted">
