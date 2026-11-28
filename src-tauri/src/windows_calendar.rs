@@ -3,11 +3,11 @@ use nova_core::db::Database;
 
 #[cfg(windows)]
 pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
-    use chrono::Utc;
     use nova_core::calendar::{
         create_event, find_event_by_external_uid, list_raw_events, set_event_external_uid,
         update_event, EventInput,
     };
+    use windows::core::HSTRING;
     use windows::ApplicationModel::Appointments::{
         Appointment, AppointmentManager, AppointmentStoreAccessType,
     };
@@ -61,7 +61,7 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
     let cal = match nova_cal {
         Some(c) => c,
         None => match store
-            .CreateAppointmentCalendarAsync(&"Nova".into())
+            .CreateAppointmentCalendarAsync(&HSTRING::from("Nova"))
             .and_then(|op| op.get())
         {
             Ok(c) => c,
@@ -84,8 +84,8 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
             .filter(|e| e.source == "local" && e.external_uid.is_none())
         {
             if let Ok(appt) = Appointment::new() {
-                let _ = appt.SetSubject(&ev.title.clone().into());
-                let _ = appt.SetDetails(&ev.notes.clone().into());
+                let _ = appt.SetSubject(&HSTRING::from(ev.title.as_str()));
+                let _ = appt.SetDetails(&HSTRING::from(ev.notes.as_str()));
                 // Windows FILETIME: 100ns intervals since 1601-01-01
                 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
                 let start_ft = UNIX_EPOCH_FILETIME + ev.start_ts * 10_000_000;
@@ -110,7 +110,10 @@ pub fn sync_windows_calendar(db: &Database) -> WindowsCalendarSyncStatus {
     }
 
     let mut pulled = 0usize;
-    let now = Utc::now().timestamp();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
     let range_start = WinDateTime {
         UniversalTime: UNIX_EPOCH_FILETIME + (now - 90 * 86400) * 10_000_000,

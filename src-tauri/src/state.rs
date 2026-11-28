@@ -12,7 +12,6 @@ use nova_core::projects::commands::ProjectProcessManager;
 use nova_core::projects::preview_server::StaticPreviewManager;
 use nova_core::projects::tools::register_project_tools;
 use nova_core::secrets::{KeyringStore, SecretStore};
-use nova_core::settings::get_setting_string;
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing_appender::non_blocking::WorkerGuard;
 
@@ -92,15 +91,6 @@ impl AppState {
             .write()
             .map_err(|_| AppError::internal("db_error lock poisoned"))? = None;
         Ok(())
-    }
-
-    /// Reads the configured `workspace_dir` setting or falls back to `<Documents>/Nova Projects`.
-    pub fn workspace_dir(&self, db: &Database) -> AppResult<PathBuf> {
-        let configured = get_setting_string(db, "workspace_dir")?;
-        Ok(configured
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.default_workspace_dir.clone()))
     }
 
     pub fn build_tool_context(&self, db: Database, workspace_dir: PathBuf) -> ToolContext {
