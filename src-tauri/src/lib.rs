@@ -112,6 +112,17 @@ pub fn run() {
             commands::calendar::import_calendar_ics,
             commands::calendar::open_in_windows_calendar,
             commands::calendar::sync_windows_calendar,
+            commands::mail::test_mail_account,
+            commands::mail::save_mail_account,
+            commands::mail::list_mail_accounts,
+            commands::mail::delete_mail_account,
+            commands::mail::sync_mail_inbox,
+            commands::mail::list_mail_messages,
+            commands::mail::read_mail_message,
+            commands::mail::send_mail_message,
+            commands::mail::list_mail_drafts,
+            commands::mail::save_mail_draft,
+            commands::mail::delete_mail_draft,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nova");

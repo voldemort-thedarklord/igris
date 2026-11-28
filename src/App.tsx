@@ -3,6 +3,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SetupWizard } from "./features/setup/SetupWizard";
 import { ChatView } from "./features/chat/ChatView";
 import { CalendarView } from "./features/calendar/CalendarView";
+import { MailView } from "./features/mail/MailView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { api, normalizeError } from "./lib/api";
 import { useAppStore, type NavSection } from "./lib/store";
@@ -117,12 +118,7 @@ export function App() {
           <ChatView activeModel={appInfo?.active_model ?? null} />
         )}
         {activeSection === "calendar" && <CalendarView />}
-        {activeSection === "mail" && (
-          <SectionPlaceholder
-            title="Mail"
-            description="Local IMAP/SMTP client with prompt-injection safe AI tools."
-          />
-        )}
+        {activeSection === "mail" && <MailView />}
         {activeSection === "projects" && (
           <SectionPlaceholder
             title="Projects"

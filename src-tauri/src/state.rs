@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use nova_core::agent::approval::ApprovalDecisionPayload;
 use nova_core::agent::tools::{register_core_tools, ToolContext, ToolRegistry};
 use nova_core::calendar::tools::register_calendar_tools;
+use nova_core::mail::tools::register_mail_tools;
 use nova_core::db::{reset_corrupt_database, Database};
 use nova_core::error::{AppError, AppResult, ErrorKind};
 use nova_core::secrets::{KeyringStore, SecretStore};
@@ -97,6 +98,7 @@ impl AppState {
         let mut reg = ToolRegistry::new();
         register_core_tools(&mut reg);
         register_calendar_tools(&mut reg);
+        register_mail_tools(&mut reg);
         reg
     }
 }

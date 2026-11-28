@@ -15,6 +15,12 @@ import type { CalendarEvent } from "../bindings/CalendarEvent";
 import type { CalendarOccurrence } from "../bindings/CalendarOccurrence";
 import type { EventInput } from "../bindings/EventInput";
 import type { WindowsCalendarSyncStatus } from "../bindings/WindowsCalendarSyncStatus";
+import type { MailAccount } from "../bindings/MailAccount";
+import type { MailAccountInput } from "../bindings/MailAccountInput";
+import type { MailMessageSummary } from "../bindings/MailMessageSummary";
+import type { MailMessageDetail } from "../bindings/MailMessageDetail";
+import type { MailDraft } from "../bindings/MailDraft";
+import type { SendMailInput } from "../bindings/SendMailInput";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -87,4 +93,30 @@ export const api = {
   openInWindowsCalendar: () => invoke<void>("open_in_windows_calendar"),
   syncWindowsCalendar: () =>
     invoke<WindowsCalendarSyncStatus>("sync_windows_calendar"),
+
+  // Mail (M5)
+  testMailAccount: (input: MailAccountInput) =>
+    invoke<void>("test_mail_account", { input }),
+  saveMailAccount: (input: MailAccountInput) =>
+    invoke<MailAccount>("save_mail_account", { input }),
+  listMailAccounts: () => invoke<MailAccount[]>("list_mail_accounts"),
+  deleteMailAccount: (accountId: string) =>
+    invoke<void>("delete_mail_account", { accountId }),
+  syncMailInbox: (accountId: string, limit?: number) =>
+    invoke<number>("sync_mail_inbox", { accountId, limit }),
+  listMailMessages: (accountId?: string, query?: string, limit?: number) =>
+    invoke<MailMessageSummary[]>("list_mail_messages", { accountId, query, limit }),
+  readMailMessage: (id: string) => invoke<MailMessageDetail>("read_mail_message", { id }),
+  sendMailMessage: (input: SendMailInput) =>
+    invoke<void>("send_mail_message", { input }),
+  listMailDrafts: () => invoke<MailDraft[]>("list_mail_drafts"),
+  saveMailDraft: (args: {
+    accountId: string;
+    toAddrs: string;
+    cc: string;
+    subject: string;
+    body: string;
+    inReplyTo?: string | null;
+  }) => invoke<MailDraft>("save_mail_draft", args),
+  deleteMailDraft: (id: string) => invoke<void>("delete_mail_draft", { id }),
 };

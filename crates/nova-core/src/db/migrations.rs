@@ -107,6 +107,55 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         );
         "#,
     ),
+    (
+        4,
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_accounts (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            imap_host TEXT NOT NULL,
+            imap_port INTEGER NOT NULL,
+            smtp_host TEXT NOT NULL,
+            smtp_port INTEGER NOT NULL,
+            smtp_security TEXT NOT NULL,
+            username TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mail_messages (
+            id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+            folder TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            message_id TEXT,
+            in_reply_to TEXT,
+            refs TEXT,
+            thread_key TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            from_addr TEXT NOT NULL,
+            to_addrs TEXT NOT NULL,
+            date_ts INTEGER NOT NULL,
+            snippet TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            seen INTEGER NOT NULL,
+            UNIQUE(account_id, folder, uid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_thread ON mail_messages(thread_key, date_ts);
+
+        CREATE TABLE IF NOT EXISTS mail_drafts (
+            id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+            to_addrs TEXT NOT NULL,
+            cc TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            in_reply_to TEXT,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    ),
 ];
 
 /// Runs all pending migrations inside individual transactions.

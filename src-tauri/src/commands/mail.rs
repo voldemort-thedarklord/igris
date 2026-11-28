@@ -1,0 +1,168 @@
+use nova_core::error::AppError;
+use nova_core::mail::imap_client::{sync_inbox_blocking, test_imap_connection};
+use nova_core::mail::smtp::{send_smtp_message, test_smtp_connection};
+use nova_core::mail::store::{
+    delete_mail_account as core_delete_account, delete_mail_draft as core_delete_draft,
+    get_mail_account, list_mail_accounts as core_list_accounts, list_mail_drafts as core_list_drafts,
+    list_mail_messages as core_list_messages, mail_secret_user, read_mail_detail,
+    save_mail_account as core_save_account, save_mail_draft as core_save_draft, MailAccount,
+    MailAccountInput, MailDraft, MailMessageDetail, MailMessageSummary, SendMailInput,
+};
+use nova_core::secrets::KEYRING_SERVICE;
+use tauri::State;
+
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn test_mail_account(input: MailAccountInput) -> Result<(), AppError> {
+    let imap_host = input.imap_host.clone();
+    let imap_port = input.imap_port;
+    let username = input.username.clone();
+    let password = input.password.clone();
+
+    tokio::task::spawn_blocking(move || {
+        test_imap_connection(&imap_host, imap_port, &username, &password)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    test_smtp_connection(
+        &input.smtp_host,
+        input.smtp_port,
+        &input.smtp_security,
+        &input.username,
+        &input.password,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn save_mail_account(
+    state: State<'_, AppState>,
+    input: MailAccountInput,
+) -> Result<MailAccount, AppError> {
+    let db = state.require_db()?;
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || core_save_account(&db, secrets.as_ref(), input))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn list_mail_accounts(state: State<'_, AppState>) -> Result<Vec<MailAccount>, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || core_list_accounts(&db))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn delete_mail_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), AppError> {
+    let db = state.require_db()?;
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || core_delete_account(&db, secrets.as_ref(), &account_id))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn sync_mail_inbox(
+    state: State<'_, AppState>,
+    account_id: String,
+    limit: Option<usize>,
+) -> Result<usize, AppError> {
+    let db = state.require_db()?;
+    let secrets = state.secrets.clone();
+    let lim = limit.unwrap_or(100);
+    tokio::task::spawn_blocking(move || sync_inbox_blocking(&db, secrets.as_ref(), &account_id, lim))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn list_mail_messages(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<MailMessageSummary>, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || {
+        core_list_messages(&db, account_id.as_deref(), query.as_deref(), limit.unwrap_or(100))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn read_mail_message(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<MailMessageDetail, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || read_mail_detail(&db, &id))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn send_mail_message(
+    state: State<'_, AppState>,
+    input: SendMailInput,
+) -> Result<(), AppError> {
+    let db = state.require_db()?;
+    let acc_id = input.account_id.clone();
+    let account = tokio::task::spawn_blocking(move || get_mail_account(&db, &acc_id))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
+    let password = state
+        .secrets
+        .get_secret(KEYRING_SERVICE, &mail_secret_user(&account.id))?
+        .ok_or_else(|| AppError::secret("Mail password missing from OS keyring."))?;
+    send_smtp_message(&account, &password, &input).await
+}
+
+#[tauri::command]
+pub async fn list_mail_drafts(state: State<'_, AppState>) -> Result<Vec<MailDraft>, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || core_list_drafts(&db))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn save_mail_draft(
+    state: State<'_, AppState>,
+    account_id: String,
+    to_addrs: String,
+    cc: String,
+    subject: String,
+    body: String,
+    in_reply_to: Option<String>,
+) -> Result<MailDraft, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || {
+        core_save_draft(
+            &db,
+            &account_id,
+            &to_addrs,
+            &cc,
+            &subject,
+            &body,
+            in_reply_to.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn delete_mail_draft(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || core_delete_draft(&db, &id))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
