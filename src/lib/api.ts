@@ -119,8 +119,12 @@ export const api = {
     invoke<void>("delete_mail_account", { accountId }),
   syncMailInbox: (accountId: string, limit?: number) =>
     invoke<number>("sync_mail_inbox", { accountId, limit }),
-  listMailMessages: (accountId?: string, query?: string, limit?: number) =>
-    invoke<MailMessageSummary[]>("list_mail_messages", { accountId, query, limit }),
+  listMailMessages: (
+    accountId?: string,
+    query?: string,
+    limit?: number,
+    folder?: string
+  ) => invoke<MailMessageSummary[]>("list_mail_messages", { accountId, query, limit, folder }),
   readMailMessage: (id: string) => invoke<MailMessageDetail>("read_mail_message", { id }),
   sendMailMessage: (input: SendMailInput) =>
     invoke<void>("send_mail_message", { input }),

@@ -9,6 +9,7 @@ import {
   Reply,
   Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   UserPlus,
@@ -67,8 +68,10 @@ const PRESETS: Record<
 export function MailView() {
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"inbox" | "drafts" | "contacts">("inbox");
-  const [messages, setMessages] = useState<MailMessageSummary[]>([]);
+  const [tab, setTab] = useState<"inbox" | "sent" | "spam" | "drafts" | "contacts">("inbox");
+  const [inboxMessages, setInboxMessages] = useState<MailMessageSummary[]>([]);
+  const [sentMessages, setSentMessages] = useState<MailMessageSummary[]>([]);
+  const [spamMessages, setSpamMessages] = useState<MailMessageSummary[]>([]);
   const [drafts, setDrafts] = useState<MailDraft[]>([]);
   const [contacts, setContacts] = useState<MailContact[]>([]);
   const [selectedMsg, setSelectedMsg] = useState<MailMessageDetail | null>(null);
@@ -115,12 +118,16 @@ export function MailView() {
     setAccounts(accs);
     const activeAcc = selectedAccountId ?? accs[0]?.id ?? null;
     if (!selectedAccountId && activeAcc) setSelectedAccountId(activeAcc);
-    const [msgs, drs, cnts] = await Promise.all([
-      api.listMailMessages(activeAcc ?? undefined, search || undefined, 100),
+    const [inbox, sent, spam, drs, cnts] = await Promise.all([
+      api.listMailMessages(activeAcc ?? undefined, search || undefined, 100, "INBOX"),
+      api.listMailMessages(activeAcc ?? undefined, search || undefined, 100, "SENT"),
+      api.listMailMessages(activeAcc ?? undefined, search || undefined, 100, "SPAM"),
       api.listMailDrafts(),
       api.listMailContacts(),
     ]);
-    setMessages(msgs);
+    setInboxMessages(inbox);
+    setSentMessages(sent);
+    setSpamMessages(spam);
     setDrafts(drs);
     setContacts(cnts);
   };
@@ -136,12 +143,16 @@ export function MailView() {
       setContacts(cnts);
       return;
     }
+    const folder = tab === "sent" ? "SENT" : tab === "spam" ? "SPAM" : "INBOX";
     const msgs = await api.listMailMessages(
       selectedAccountId ?? undefined,
       search || undefined,
-      100
+      100,
+      folder
     );
-    setMessages(msgs);
+    if (folder === "SENT") setSentMessages(msgs);
+    else if (folder === "SPAM") setSpamMessages(msgs);
+    else setInboxMessages(msgs);
   };
 
   const handleSync = async () => {
@@ -150,7 +161,7 @@ export function MailView() {
     setError(null);
     try {
       const count = await api.syncMailInbox(selectedAccountId, 100);
-      setStatus(`Synced ${count} message(s).`);
+      setStatus(`Synced ${count} message(s) across Inbox, Sent & Spam.`);
       await loadAll();
     } catch (err) {
       setError(normalizeError(err).message);
@@ -163,7 +174,11 @@ export function MailView() {
     setError(null);
     const detail = await api.readMailMessage(id);
     setSelectedMsg(detail);
-    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, seen: true } : m)));
+    const markSeen = (prev: MailMessageSummary[]) =>
+      prev.map((m) => (m.id === id ? { ...m, seen: true } : m));
+    setInboxMessages(markSeen);
+    setSentMessages(markSeen);
+    setSpamMessages(markSeen);
   };
 
   const handlePresetChange = (next: ProviderPreset) => {
@@ -248,6 +263,7 @@ export function MailView() {
       });
       setComposeOpen(false);
       setStatus("Email sent.");
+      await loadAll();
     } catch (err) {
       setError(normalizeError(err).message);
     } finally {
@@ -364,7 +380,25 @@ export function MailView() {
               tab === "inbox" ? "bg-accent/15 text-accent" : "text-muted hover:text-text"
             }`}
           >
-            <Mail className="h-3.5 w-3.5" /> Inbox ({messages.length})
+            <Mail className="h-3.5 w-3.5" /> Inbox ({inboxMessages.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("sent")}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 ${
+              tab === "sent" ? "bg-accent/15 text-accent" : "text-muted hover:text-text"
+            }`}
+          >
+            <Send className="h-3.5 w-3.5" /> Sent ({sentMessages.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("spam")}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 ${
+              tab === "spam" ? "bg-accent/15 text-accent" : "text-muted hover:text-text"
+            }`}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" /> Spam ({spamMessages.length})
           </button>
           <button
             type="button"
@@ -396,7 +430,15 @@ export function MailView() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={tab === "contacts" ? "Search contacts..." : "Search cached mail..."}
+              placeholder={
+                tab === "contacts"
+                  ? "Search contacts..."
+                  : tab === "sent"
+                  ? "Search sent..."
+                  : tab === "spam"
+                  ? "Search spam..."
+                  : "Search cached mail..."
+              }
               className="w-full rounded-xl border border-border bg-surface-2 py-1.5 pr-2 pl-8 text-xs text-text"
             />
           </form>
@@ -415,7 +457,7 @@ export function MailView() {
                 type="button"
                 disabled={!selectedAccountId || syncing}
                 onClick={() => void handleSync()}
-                title="Sync INBOX"
+                title="Sync Inbox, Sent & Spam"
                 className="rounded-xl border border-border p-1.5 text-text hover:bg-surface-2 disabled:opacity-40"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
@@ -444,36 +486,69 @@ export function MailView() {
         )}
 
         <div className="flex-1 overflow-y-auto divide-y divide-border">
-          {tab === "inbox" ? (
-            messages.length === 0 ? (
-              <div className="p-6 text-center text-xs text-muted">
-                No cached messages. Connect an account and click Sync.
-              </div>
-            ) : (
-              messages.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => void handleOpenMessage(m.id)}
-                  className={`block w-full px-3.5 py-3 text-left text-xs transition-colors hover:bg-surface-2 ${
-                    selectedMsg?.id === m.id ? "bg-surface-2" : ""
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`truncate ${m.seen ? "text-muted" : "font-semibold text-text"}`}>
-                      {m.from_addr || "(unknown)"}
-                    </span>
-                    <span className="shrink-0 text-[10px] text-muted">
-                      {format(new Date(m.date_ts * 1000), "MMM d")}
-                    </span>
-                  </div>
-                  <div className={`mt-0.5 truncate ${m.seen ? "text-text" : "font-semibold text-text"}`}>
-                    {m.subject}
-                  </div>
-                  <div className="mt-0.5 truncate text-[11px] text-muted">{m.snippet}</div>
-                </button>
-              ))
-            )
+          {tab === "inbox" || tab === "sent" || tab === "spam" ? (
+            (() => {
+              const activeList =
+                tab === "sent"
+                  ? sentMessages
+                  : tab === "spam"
+                  ? spamMessages
+                  : inboxMessages;
+              const emptyText =
+                tab === "sent"
+                  ? "No sent messages yet. Send an email or click Sync."
+                  : tab === "spam"
+                  ? "No spam messages cached. Click Sync to check Spam/Junk."
+                  : "No cached messages. Connect an account and click Sync.";
+
+              return (
+                <>
+                  {tab === "spam" && (
+                    <div className="border-b border-amber-500/20 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">
+                      Spam folder — remote images &amp; links are stripped; messages here are
+                      untrusted.
+                    </div>
+                  )}
+                  {activeList.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-muted">{emptyText}</div>
+                  ) : (
+                    activeList.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void handleOpenMessage(m.id)}
+                        className={`block w-full px-3.5 py-3 text-left text-xs transition-colors hover:bg-surface-2 ${
+                          selectedMsg?.id === m.id ? "bg-surface-2" : ""
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`truncate ${
+                              m.seen ? "text-muted" : "font-semibold text-text"
+                            }`}
+                          >
+                            {tab === "sent"
+                              ? `To: ${m.to_addrs || "(unknown)"}`
+                              : m.from_addr || "(unknown)"}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-muted">
+                            {format(new Date(m.date_ts * 1000), "MMM d")}
+                          </span>
+                        </div>
+                        <div
+                          className={`mt-0.5 truncate ${
+                            m.seen ? "text-text" : "font-semibold text-text"
+                          }`}
+                        >
+                          {m.subject}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-muted">{m.snippet}</div>
+                      </button>
+                    ))
+                  )}
+                </>
+              );
+            })()
           ) : tab === "drafts" ? (
             drafts.length === 0 ? (
               <div className="p-6 text-center text-xs text-muted">No drafts saved.</div>
@@ -577,7 +652,14 @@ export function MailView() {
           <>
             <header className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
               <div>
-                <h2 className="text-base font-medium text-text">{selectedMsg.subject}</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-medium text-text">{selectedMsg.subject}</h2>
+                  {selectedMsg.folder.toUpperCase() === "SPAM" && (
+                    <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                      Spam
+                    </span>
+                  )}
+                </div>
                 <div className="mt-1 text-xs text-muted">
                   From: <span className="text-text">{selectedMsg.from_addr}</span> · To:{" "}
                   {selectedMsg.to_addrs}
@@ -590,7 +672,11 @@ export function MailView() {
                 <button
                   type="button"
                   onClick={() => {
-                    const parsed = parseNameAndEmail(selectedMsg.from_addr);
+                    const rawAddr =
+                      selectedMsg.folder.toUpperCase() === "SENT"
+                        ? selectedMsg.to_addrs.split(",")[0] ?? selectedMsg.to_addrs
+                        : selectedMsg.from_addr;
+                    const parsed = parseNameAndEmail(rawAddr);
                     openContactModal(parsed.name, parsed.email);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-xs text-text hover:bg-surface-2"

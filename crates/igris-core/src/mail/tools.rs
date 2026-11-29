@@ -9,8 +9,9 @@ use crate::error::{AppError, AppResult};
 use crate::mail::smtp::send_smtp_message;
 use crate::mail::store::{
     get_mail_account, get_thread_messages, list_mail_accounts, list_mail_contacts,
-    list_mail_messages, mail_secret_user, read_mail_detail, resolve_recipient_or_contact,
-    save_mail_contact, save_mail_draft, wrap_untrusted_email, MailContactInput, SendMailInput,
+    list_mail_messages, mail_secret_user, read_mail_detail, record_local_sent_message,
+    resolve_recipient_or_contact, save_mail_contact, save_mail_draft, wrap_untrusted_email,
+    MailContactInput, SendMailInput,
 };
 use crate::secrets::KEYRING_SERVICE;
 
@@ -39,6 +40,7 @@ impl AgentTool for SearchMailTool {
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
+                "folder": { "type": "string", "description": "Optional folder filter: INBOX, SENT, or SPAM (defaults to INBOX and SENT, excluding SPAM)" },
                 "limit": { "type": "integer" }
             }
         })
@@ -52,6 +54,10 @@ impl AgentTool for SearchMailTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let folder = args
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
         let db = ctx.db.clone();
         let msgs = tokio::task::spawn_blocking(move || {
@@ -60,7 +66,7 @@ impl AgentTool for SearchMailTool {
             } else {
                 Some(query.as_str())
             };
-            list_mail_messages(&db, None, q, limit)
+            list_mail_messages(&db, None, folder.as_deref(), q, limit)
         })
         .await
         .map_err(|e| AppError::internal(e.to_string()))??;
@@ -493,6 +499,12 @@ impl AgentTool for SendMailTool {
             in_reply_to,
         };
         send_smtp_message(&account, &password, &input).await?;
+        let db_sent = ctx.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = record_local_sent_message(&db_sent, &account, &input);
+            let _ = db_sent.checkpoint();
+        })
+        .await;
         Ok(ToolOutput::clean(json!({"sent": true}).to_string()))
     }
 }

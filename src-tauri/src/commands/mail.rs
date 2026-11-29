@@ -6,7 +6,7 @@ use igris_core::mail::store::{
     delete_mail_draft as core_delete_draft, get_mail_account,
     list_mail_accounts as core_list_accounts, list_mail_contacts as core_list_contacts,
     list_mail_drafts as core_list_drafts, list_mail_messages as core_list_messages,
-    mail_secret_user, read_mail_detail, resolve_recipient_or_contact,
+    mail_secret_user, read_mail_detail, record_local_sent_message, resolve_recipient_or_contact,
     save_mail_account as core_save_account, save_mail_contact as core_save_contact,
     save_mail_draft as core_save_draft, MailAccount, MailAccountInput, MailContact,
     MailContactInput, MailDraft, MailMessageDetail, MailMessageSummary, SendMailInput,
@@ -91,10 +91,17 @@ pub async fn list_mail_messages(
     account_id: Option<String>,
     query: Option<String>,
     limit: Option<usize>,
+    folder: Option<String>,
 ) -> Result<Vec<MailMessageSummary>, AppError> {
     let db = state.require_db()?;
     tokio::task::spawn_blocking(move || {
-        core_list_messages(&db, account_id.as_deref(), query.as_deref(), limit.unwrap_or(100))
+        core_list_messages(
+            &db,
+            account_id.as_deref(),
+            folder.as_deref(),
+            query.as_deref(),
+            limit.unwrap_or(100),
+        )
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))?
@@ -144,7 +151,16 @@ pub async fn send_mail_message(
         .secrets
         .get_secret(KEYRING_SERVICE, &mail_secret_user(&account.id))?
         .ok_or_else(|| AppError::secret("Mail password missing from OS keyring."))?;
-    send_smtp_message(&account, &password, &input).await
+    send_smtp_message(&account, &password, &input).await?;
+
+    if let Ok(db_sent) = state.require_db() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = record_local_sent_message(&db_sent, &account, &input);
+            let _ = db_sent.checkpoint();
+        })
+        .await;
+    }
+    Ok(())
 }
 
 #[tauri::command]

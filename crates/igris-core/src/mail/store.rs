@@ -446,6 +446,17 @@ pub fn upsert_mail_message(
     let id = uuid::Uuid::new_v4().to_string();
 
     db.with_conn(|conn| {
+        if folder.eq_ignore_ascii_case("SENT") && uid > 0 {
+            conn.execute(
+                "DELETE FROM mail_messages
+                 WHERE account_id = ?1
+                   AND UPPER(folder) = 'SENT'
+                   AND uid < 0
+                   AND subject = ?2
+                   AND ABS(date_ts - ?3) <= 300",
+                rusqlite::params![account_id, parsed.subject, parsed.date_ts],
+            )?;
+        }
         conn.execute(
             "INSERT INTO mail_messages
              (id, account_id, folder, uid, message_id, in_reply_to, refs, thread_key, subject, from_addr, to_addrs, date_ts, snippet, body_text, seen)
@@ -477,9 +488,29 @@ pub fn upsert_mail_message(
     })
 }
 
+pub fn record_local_sent_message(
+    db: &Database,
+    account: &MailAccount,
+    input: &SendMailInput,
+) -> AppResult<()> {
+    let synthetic_uid = -(Utc::now().timestamp_millis().max(1));
+    let parsed = ParsedMimeMessage {
+        message_id: None,
+        in_reply_to: input.in_reply_to.clone(),
+        refs: None,
+        subject: input.subject.clone(),
+        from_addr: account.email.clone(),
+        to_addrs: input.to.clone(),
+        date_ts: Utc::now().timestamp(),
+        body_text: input.body.clone(),
+    };
+    upsert_mail_message(db, &account.id, "SENT", synthetic_uid, true, &parsed)
+}
+
 pub fn list_mail_messages(
     db: &Database,
     account_id: Option<&str>,
+    folder: Option<&str>,
     query: Option<&str>,
     limit: usize,
 ) -> AppResult<Vec<MailMessageSummary>> {
@@ -492,18 +523,25 @@ pub fn list_mail_messages(
             "SELECT id, account_id, folder, uid, message_id, in_reply_to, thread_key, subject, from_addr, to_addrs, date_ts, snippet, seen
              FROM mail_messages WHERE 1=1",
         );
-        if account_id.is_some() {
-            sql.push_str(" AND account_id = ?1");
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(acc) = account_id {
+            sql.push_str(" AND account_id = ?");
+            params.push(rusqlite::types::Value::Text(acc.to_string()));
+        }
+        if let Some(f) = folder.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND UPPER(folder) = UPPER(?)");
+            params.push(rusqlite::types::Value::Text(f.to_string()));
+        } else {
+            sql.push_str(" AND UPPER(folder) != 'SPAM'");
         }
         if !q.is_empty() {
-            if account_id.is_some() {
-                sql.push_str(" AND (subject LIKE ?2 OR from_addr LIKE ?2 OR body_text LIKE ?2)");
-            } else {
-                sql.push_str(" AND (subject LIKE ?1 OR from_addr LIKE ?1 OR body_text LIKE ?1)");
+            sql.push_str(" AND (subject LIKE ? OR from_addr LIKE ? OR to_addrs LIKE ? OR body_text LIKE ?)");
+            for _ in 0..4 {
+                params.push(rusqlite::types::Value::Text(pattern.clone()));
             }
         }
-        sql.push_str(" ORDER BY date_ts DESC LIMIT ");
-        sql.push_str(&lim.to_string());
+        sql.push_str(" ORDER BY date_ts DESC LIMIT ?");
+        params.push(rusqlite::types::Value::Integer(lim));
 
         let mut stmt = conn.prepare(&sql)?;
         let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MailMessageSummary> {
@@ -524,12 +562,7 @@ pub fn list_mail_messages(
             })
         };
 
-        let rows = match (account_id, q.is_empty()) {
-            (Some(acc), false) => stmt.query_map(rusqlite::params![acc, pattern], mapper)?,
-            (Some(acc), true) => stmt.query_map(rusqlite::params![acc], mapper)?,
-            (None, false) => stmt.query_map(rusqlite::params![pattern], mapper)?,
-            (None, true) => stmt.query_map([], mapper)?,
-        };
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), mapper)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     })
 }
@@ -1032,6 +1065,113 @@ mod tests {
 
         delete_mail_contact(&db, &mom.id).unwrap();
         assert_eq!(list_mail_contacts(&db, None).unwrap().len(), 2);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mail_folders_filter_and_sent_dedupe() {
+        let path = std::env::temp_dir().join(format!("igris_folders_{}.db", uuid::Uuid::new_v4()));
+        let secrets = crate::secrets::InMemorySecretStore::new();
+        let db = Database::open(&path, &secrets).expect("open db");
+        let acc = save_mail_account(
+            &db,
+            &secrets,
+            MailAccountInput {
+                name: "Test".into(),
+                email: "me@example.com".into(),
+                imap_host: "imap.example.com".into(),
+                imap_port: 993,
+                smtp_host: "smtp.example.com".into(),
+                smtp_port: 465,
+                smtp_security: "tls".into(),
+                username: "me@example.com".into(),
+                password: "pw".into(),
+            },
+        )
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        upsert_mail_message(
+            &db,
+            &acc.id,
+            "INBOX",
+            1,
+            false,
+            &ParsedMimeMessage {
+                message_id: None,
+                in_reply_to: None,
+                refs: None,
+                subject: "Welcome".into(),
+                from_addr: "alice@example.com".into(),
+                to_addrs: "me@example.com".into(),
+                date_ts: now,
+                body_text: "Hello inbox".into(),
+            },
+        )
+        .unwrap();
+        upsert_mail_message(
+            &db,
+            &acc.id,
+            "SPAM",
+            2,
+            false,
+            &ParsedMimeMessage {
+                message_id: None,
+                in_reply_to: None,
+                refs: None,
+                subject: "Prize Winner".into(),
+                from_addr: "spam@spam.test".into(),
+                to_addrs: "me@example.com".into(),
+                date_ts: now,
+                body_text: "Claim now".into(),
+            },
+        )
+        .unwrap();
+
+        record_local_sent_message(
+            &db,
+            &acc,
+            &SendMailInput {
+                account_id: acc.id.clone(),
+                to: "bob@example.com".into(),
+                cc: None,
+                subject: "Plans".into(),
+                body: "See you soon".into(),
+                in_reply_to: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(list_mail_messages(&db, Some(&acc.id), Some("INBOX"), None, 50).unwrap().len(), 1);
+        assert_eq!(list_mail_messages(&db, Some(&acc.id), Some("SPAM"), None, 50).unwrap().len(), 1);
+        assert_eq!(list_mail_messages(&db, Some(&acc.id), Some("SENT"), None, 50).unwrap().len(), 1);
+        // None excludes SPAM by default
+        assert_eq!(list_mail_messages(&db, Some(&acc.id), None, None, 50).unwrap().len(), 2);
+
+        // Positive UID Sent sync deduplicates the synthetic local Sent entry
+        upsert_mail_message(
+            &db,
+            &acc.id,
+            "SENT",
+            42,
+            true,
+            &ParsedMimeMessage {
+                message_id: Some("<sent42@example.com>".into()),
+                in_reply_to: None,
+                refs: None,
+                subject: "Plans".into(),
+                from_addr: "me@example.com".into(),
+                to_addrs: "bob@example.com".into(),
+                date_ts: now + 5,
+                body_text: "See you soon".into(),
+            },
+        )
+        .unwrap();
+
+        let sent = list_mail_messages(&db, Some(&acc.id), Some("SENT"), None, 50).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].uid, 42);
 
         let _ = std::fs::remove_file(path);
     }
