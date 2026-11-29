@@ -220,6 +220,7 @@ export function App() {
               activeModel={appInfo?.active_model ?? null}
               voiceState={voiceState}
               onOpenVoiceSettings={() => setActiveSection("settings")}
+              onModelChanged={loadInfo}
             />
           )}
           {activeSection === "calendar" && <CalendarView />}

@@ -49,6 +49,7 @@ pub fn run() {
                 .app_log_dir()
                 .unwrap_or_else(|_| data_dir.join("logs"));
             let models_dir = data_dir.join("models").join("whisper");
+            let tts_dir = data_dir.join("models").join("tts");
             let default_workspace_dir = app
                 .path()
                 .document_dir()
@@ -153,14 +154,16 @@ pub fn run() {
                 db_path,
                 log_dir,
                 models_dir.clone(),
+                tts_dir,
                 default_workspace_dir,
                 voice_ctrl.clone(),
                 log_guard,
             );
 
-            // Auto-start background wake-word loop if enabled and model is already installed
+            // Auto-start background wake-word loop and configure selected voice
             if let Ok(db) = state.require_db() {
                 let vcfg = state::load_voice_config_sync(&db);
+                state.tts.set_voice(&vcfg.tts_voice);
                 if vcfg.wake_enabled {
                     let installed = whisper_model_catalog(&models_dir)
                         .into_iter()
@@ -289,6 +292,10 @@ pub fn run() {
             commands::voice::speak_text,
             commands::voice::stop_speaking,
             commands::voice::toggle_wake_word,
+            commands::voice::get_recommended_whisper_model,
+            commands::voice::list_tts_voices,
+            commands::voice::download_tts_voice,
+            commands::voice::cancel_tts_download,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Igris");
@@ -308,6 +315,9 @@ pub fn run() {
             state.tts.stop();
             tauri::async_runtime::block_on(state.proc_mgr.stop_all());
             state.preview_mgr.stop_all();
+            if let Ok(db) = state.require_db() {
+                let _ = db.checkpoint();
+            }
         }
         _ => {}
     });

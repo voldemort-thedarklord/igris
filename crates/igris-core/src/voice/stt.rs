@@ -29,10 +29,17 @@ pub fn whisper_model_catalog(models_dir: &Path) -> Vec<WhisperModelInfo> {
         ),
         (
             "base.en",
-            "Whisper Base English (Higher accuracy, ~60 MB)",
+            "Whisper Base English (Balanced accuracy, ~60 MB)",
             "ggml-base.en-q5_1.bin",
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
             60_000_000u64,
+        ),
+        (
+            "small.en",
+            "Whisper Small English (Best accuracy, ~190 MB)",
+            "ggml-small.en-q5_1.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+            190_100_000u64,
         ),
     ];
 
@@ -47,6 +54,24 @@ pub fn whisper_model_catalog(models_dir: &Path) -> Vec<WhisperModelInfo> {
             installed: models_dir.join(filename).is_file(),
         })
         .collect()
+}
+
+/// Chooses the highest-accuracy Whisper model that runs comfortably on the detected hardware.
+pub fn pick_best_whisper_model(hw: &crate::hardware::HardwareInfo) -> &'static str {
+    let ram_gb = hw.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let vram_gb = hw
+        .gpu
+        .as_ref()
+        .and_then(|g| g.vram_mb)
+        .map(|m| m as f64 / 1024.0);
+
+    if vram_gb.is_some_and(|v| v >= 5.5) || (ram_gb >= 12.0 && hw.cpu_cores >= 8) {
+        "small.en"
+    } else if ram_gb >= 7.0 || hw.cpu_cores >= 4 {
+        "base.en"
+    } else {
+        "tiny.en"
+    }
 }
 
 pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> AppResult<PathBuf> {
@@ -238,12 +263,38 @@ mod tests {
     use crate::voice::wakeword::detect_wake_word;
 
     #[test]
-    fn catalog_lists_tiny_and_base_english() {
+    fn catalog_lists_tiny_base_and_small_english() {
         let dir = std::env::temp_dir().join("igris_whisper_cat_test");
         let cat = whisper_model_catalog(&dir);
-        assert_eq!(cat.len(), 2);
+        assert_eq!(cat.len(), 3);
         assert_eq!(cat[0].id, "tiny.en");
         assert_eq!(cat[1].id, "base.en");
+        assert_eq!(cat[2].id, "small.en");
+    }
+
+    #[test]
+    fn pick_best_whisper_model_tiers() {
+        use crate::hardware::{GpuInfo, HardwareInfo};
+
+        let gib = 1024 * 1024 * 1024u64;
+        let hw = |cores: usize, ram_gib: u64, vram_mb: Option<u64>| HardwareInfo {
+            total_ram_bytes: ram_gib * gib,
+            available_ram_bytes: (ram_gib / 2) * gib,
+            cpu_brand: "Test CPU".into(),
+            cpu_cores: cores,
+            free_disk_bytes: 100 * gib,
+            models_dir: "/tmp".into(),
+            gpu: vram_mb.map(|v| GpuInfo {
+                name: "Test GPU".into(),
+                vram_mb: Some(v),
+                vendor: "NVIDIA".into(),
+            }),
+        };
+
+        assert_eq!(pick_best_whisper_model(&hw(2, 4, None)), "tiny.en");
+        assert_eq!(pick_best_whisper_model(&hw(4, 8, None)), "base.en");
+        assert_eq!(pick_best_whisper_model(&hw(16, 14, None)), "small.en");
+        assert_eq!(pick_best_whisper_model(&hw(4, 8, Some(8192))), "small.en");
     }
 
     #[tokio::test]

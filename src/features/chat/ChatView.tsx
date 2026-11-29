@@ -1,23 +1,33 @@
 import { useEffect, useRef, useState } from "react";
-import { Mic, Plus, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
+import { Mic, Plus, RefreshCw, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
+import { formatBytes } from "../../lib/format";
 import { useAppStore } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { ToolStep, type ToolStepData } from "../../components/ToolStep";
 import { ApprovalCard, type PendingApproval } from "../../components/ApprovalCard";
 import type { Conversation } from "../../bindings/Conversation";
 import type { ChatMessage } from "../../bindings/ChatMessage";
+import type { InstalledModel } from "../../bindings/InstalledModel";
 import type { VoiceState } from "../../bindings/VoiceState";
 
 interface ChatViewProps {
   activeModel: string | null;
   voiceState: VoiceState;
   onOpenVoiceSettings: () => void;
+  onModelChanged: () => Promise<void>;
 }
 
-export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatViewProps) {
+export function ChatView({
+  activeModel,
+  voiceState,
+  onOpenVoiceSettings,
+  onModelChanged,
+}: ChatViewProps) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
+  const [switchingModel, setSwitchingModel] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -50,13 +60,37 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
     setMessages(msgs);
   };
 
+  const loadInstalledModels = async () => {
+    try {
+      const list = await api.listInstalledModels();
+      setInstalledModels(list);
+    } catch {
+      // Ollama may be temporarily offline; keep showing activeModel
+    }
+  };
+
   useEffect(() => {
     void loadConversations(true);
+    void loadInstalledModels();
     void api
       .getVoiceConfig()
       .then((cfg) => setAutoSpeak(cfg.tts_enabled))
       .catch(() => {});
   }, []);
+
+  const handleSelectModel = async (nextModel: string) => {
+    if (!nextModel || nextModel === activeModel || switchingModel) return;
+    setSwitchingModel(true);
+    setError(null);
+    try {
+      await api.setSetting("active_model", nextModel);
+      await onModelChanged();
+    } catch (err) {
+      setError(normalizeError(err).message);
+    } finally {
+      setSwitchingModel(false);
+    }
+  };
 
   useEffect(() => {
     if (!activeId) {
@@ -376,8 +410,36 @@ export function ChatView({ activeModel, voiceState, onOpenVoiceSettings }: ChatV
               )}
               TTS {autoSpeak ? "On" : "Off"}
             </button>
-            <div className="rounded-full border border-border bg-surface px-3 py-1 text-[11px] text-muted">
-              Model: <span className="text-text">{activeModel ?? "None"}</span>
+            <div className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] text-muted">
+              <span>Model:</span>
+              <select
+                aria-label="Select model"
+                disabled={streaming || switchingModel}
+                value={activeModel ?? ""}
+                onChange={(e) => void handleSelectModel(e.target.value)}
+                className="max-w-[190px] bg-transparent py-0.5 text-text outline-none disabled:opacity-50"
+              >
+                {!activeModel && <option value="">None selected</option>}
+                {activeModel &&
+                  !installedModels.some((m) => m.name === activeModel) && (
+                    <option value={activeModel} className="bg-surface text-text">
+                      {activeModel}
+                    </option>
+                  )}
+                {installedModels.map((m) => (
+                  <option key={m.name} value={m.name} className="bg-surface text-text">
+                    {m.name} ({formatBytes(m.size)})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                title="Refresh installed models"
+                onClick={() => void loadInstalledModels()}
+                className="rounded p-0.5 text-muted hover:text-text"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
             </div>
           </div>
         </header>

@@ -1,7 +1,396 @@
+use std::collections::VecDeque;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::error::{AppError, AppResult};
+use futures_util::StreamExt;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::voice::{TtsVoiceInfo, VoiceModelProgressEvent, DEFAULT_TTS_VOICE};
+
+struct TtsVoiceCatalogSpec {
+    id: &'static str,
+    label: &'static str,
+    accent: &'static str,
+    gender: &'static str,
+    approx_size_bytes: u64,
+    onnx_url: &'static str,
+    json_url: &'static str,
+}
+
+const TTS_VOICES: &[TtsVoiceCatalogSpec] = &[
+    TtsVoiceCatalogSpec {
+        id: "en_US-ryan-medium",
+        label: "Ryan — Natural Male (US, Balanced)",
+        accent: "US",
+        gender: "male",
+        approx_size_bytes: 63_201_294,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/medium/en_US-ryan-medium.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
+    },
+    TtsVoiceCatalogSpec {
+        id: "en_GB-alan-medium",
+        label: "Alan — Calm Male (UK, Composed)",
+        accent: "UK",
+        gender: "male",
+        approx_size_bytes: 63_201_294,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json",
+    },
+    TtsVoiceCatalogSpec {
+        id: "en_US-ryan-high",
+        label: "Ryan HD — Studio Male (US, High Quality)",
+        accent: "US",
+        gender: "male",
+        approx_size_bytes: 120_786_792,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx.json",
+    },
+];
+
+pub fn piper_binary_path(tts_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        tts_dir.join("piper").join("piper.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        tts_dir.join("piper").join("piper")
+    }
+}
+
+fn voice_paths(tts_dir: &Path, voice_id: &str) -> (PathBuf, PathBuf) {
+    let dir = tts_dir.join("voices");
+    (
+        dir.join(format!("{voice_id}.onnx")),
+        dir.join(format!("{voice_id}.onnx.json")),
+    )
+}
+
+fn piper_engine_url() -> Option<(&'static str, bool)> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some((
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz",
+            false,
+        ))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some((
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+            true,
+        ))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some((
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_aarch64.tar.gz",
+            false,
+        ))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some((
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_x64.tar.gz",
+            false,
+        ))
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+    )))]
+    {
+        None
+    }
+}
+
+pub fn tts_voice_catalog(tts_dir: &Path) -> Vec<TtsVoiceInfo> {
+    let engine_installed = piper_binary_path(tts_dir).is_file();
+    TTS_VOICES
+        .iter()
+        .map(|spec| {
+            let (onnx, json) = voice_paths(tts_dir, spec.id);
+            TtsVoiceInfo {
+                id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                accent: spec.accent.to_string(),
+                gender: spec.gender.to_string(),
+                approx_size_bytes: spec.approx_size_bytes,
+                installed: engine_installed && onnx.is_file() && json.is_file(),
+                engine_installed,
+            }
+        })
+        .collect()
+}
+
+async fn download_atomic_file<F>(
+    http: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+    voice_id: &str,
+    status_label: &str,
+    approx_total: Option<u64>,
+    min_bytes: u64,
+    on_progress: &mut F,
+    cancel: &watch::Receiver<bool>,
+) -> AppResult<u64>
+where
+    F: FnMut(VoiceModelProgressEvent) + Send,
+{
+    let part_path = dest_path.with_extension(format!(
+        "{}.part",
+        dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("tmp")
+    ));
+    let _ = tokio::fs::remove_file(&part_path).await;
+
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| AppError::network(format!("Failed to download TTS asset: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AppError::network(format!(
+            "TTS download failed: HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let total_bytes = resp.content_length().or(approx_total);
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        if *cancel.borrow() {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(AppError::new(
+                ErrorKind::Cancelled,
+                "TTS voice download cancelled.",
+            ));
+        }
+        let bytes = chunk.map_err(|e| AppError::network(e.to_string()))?;
+        file.write_all(&bytes).await?;
+        downloaded += bytes.len() as u64;
+        on_progress(VoiceModelProgressEvent {
+            model_id: voice_id.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes,
+            status: status_label.to_string(),
+        });
+    }
+    file.flush().await?;
+    drop(file);
+
+    if downloaded < min_bytes {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::validation(format!(
+            "Downloaded TTS asset failed minimum size verification ({downloaded} bytes)."
+        )));
+    }
+
+    tokio::fs::rename(&part_path, dest_path).await?;
+    Ok(downloaded)
+}
+
+fn validate_safe_rel_path(path: &Path) -> AppResult<()> {
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(AppError::validation(format!(
+                    "Unsafe archive path component: {}",
+                    path.display()
+                )));
+            }
+            Component::Normal(_) | Component::CurDir => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_piper_archive(archive_path: &Path, tts_dir: &Path, is_zip: bool) -> AppResult<()> {
+    if is_zip {
+        let file = std::fs::File::open(archive_path)?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| AppError::io(format!("Invalid Piper zip archive: {e}")))?;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| AppError::io(format!("Zip entry read failed: {e}")))?;
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = tts_dir.join(enclosed);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
+    } else {
+        let file = std::fs::File::open(archive_path)?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        for entry in archive
+            .entries()
+            .map_err(|e| AppError::io(format!("Invalid Piper tar.gz archive: {e}")))?
+        {
+            let mut entry = entry.map_err(|e| AppError::io(format!("Tar read failed: {e}")))?;
+            let rel = entry
+                .path()
+                .map_err(|e| AppError::io(format!("Tar path invalid: {e}")))?
+                .into_owned();
+            validate_safe_rel_path(&rel)?;
+            let out_path = tts_dir.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            entry
+                .unpack_in(tts_dir)
+                .map_err(|e| AppError::io(format!("Failed to unpack {}: {e}", rel.display())))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = piper_binary_path(tts_dir);
+            if bin.is_file() {
+                if let Ok(meta) = std::fs::metadata(&bin) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = std::fs::set_permissions(&bin, perms);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Downloads the local Piper neural TTS runtime (once per machine) plus the selected male voice model.
+pub async fn download_tts_voice<F>(
+    tts_dir: &Path,
+    voice_id: &str,
+    mut on_progress: F,
+    cancel: watch::Receiver<bool>,
+) -> AppResult<PathBuf>
+where
+    F: FnMut(VoiceModelProgressEvent) + Send,
+{
+    let spec = TTS_VOICES
+        .iter()
+        .find(|v| v.id == voice_id)
+        .ok_or_else(|| AppError::validation(format!("Unknown TTS voice '{voice_id}'.")))?;
+
+    let voices_dir = tts_dir.join("voices");
+    tokio::fs::create_dir_all(&voices_dir).await?;
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| AppError::network(e.to_string()))?;
+
+    let bin_path = piper_binary_path(tts_dir);
+    if !bin_path.is_file() {
+        let (engine_url, is_zip) = piper_engine_url().ok_or_else(|| {
+            AppError::internal(
+                "Prebuilt Piper neural TTS binary is not available for this CPU/OS; using system male voice.",
+            )
+        })?;
+        let archive_path = tts_dir.join(if is_zip {
+            "piper_engine.zip"
+        } else {
+            "piper_engine.tar.gz"
+        });
+
+        download_atomic_file(
+            &http,
+            engine_url,
+            &archive_path,
+            voice_id,
+            "Downloading neural voice engine (Piper)...",
+            Some(25_000_000),
+            5_000_000,
+            &mut on_progress,
+            &cancel,
+        )
+        .await?;
+
+        on_progress(VoiceModelProgressEvent {
+            model_id: voice_id.to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            status: "Extracting neural voice engine...".into(),
+        });
+
+        let arch_c = archive_path.clone();
+        let dir_c = tts_dir.to_path_buf();
+        let extract_res =
+            tokio::task::spawn_blocking(move || extract_piper_archive(&arch_c, &dir_c, is_zip))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))?;
+        let _ = tokio::fs::remove_file(&archive_path).await;
+        extract_res?;
+
+        if !bin_path.is_file() {
+            return Err(AppError::internal(
+                "Piper binary missing after archive extraction.",
+            ));
+        }
+    }
+
+    let (onnx_path, json_path) = voice_paths(tts_dir, voice_id);
+    if !json_path.is_file() {
+        download_atomic_file(
+            &http,
+            spec.json_url,
+            &json_path,
+            voice_id,
+            "Downloading voice configuration...",
+            Some(5_000),
+            100,
+            &mut on_progress,
+            &cancel,
+        )
+        .await?;
+    }
+
+    if !onnx_path.is_file() {
+        download_atomic_file(
+            &http,
+            spec.onnx_url,
+            &onnx_path,
+            voice_id,
+            "downloading",
+            Some(spec.approx_size_bytes),
+            1_000_000,
+            &mut on_progress,
+            &cancel,
+        )
+        .await?;
+    }
+
+    on_progress(VoiceModelProgressEvent {
+        model_id: voice_id.to_string(),
+        downloaded_bytes: spec.approx_size_bytes,
+        total_bytes: Some(spec.approx_size_bytes),
+        status: "ready".into(),
+    });
+    Ok(onnx_path)
+}
 
 /// Strips markdown code blocks, links, and formatting syntax into clean spoken prose.
 pub fn sanitize_for_speech(markdown: &str) -> String {
@@ -52,23 +441,200 @@ pub fn sanitize_for_speech(markdown: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-#[derive(Default)]
+/// Linearly resamples mono `f32` PCM from `src_rate` to `dst_rate`.
+pub fn resample_mono_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    if src_rate == dst_rate {
+        return samples.to_vec();
+    }
+    let out_len = ((samples.len() as f64) * (dst_rate as f64) / (src_rate as f64)).ceil() as usize;
+    let mut out = Vec::with_capacity(out_len.max(1));
+    let ratio = src_rate as f64 / dst_rate as f64;
+    for i in 0..out_len.max(1) {
+        let pos = (i as f64) * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        if idx + 1 < samples.len() {
+            out.push(samples[idx] * (1.0 - frac) + samples[idx + 1] * frac);
+        } else if idx < samples.len() {
+            out.push(samples[idx]);
+        }
+    }
+    out
+}
+
+fn read_piper_sample_rate(json_path: &Path) -> u32 {
+    std::fs::read_to_string(json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("audio")?.get("sample_rate")?.as_u64())
+        .map(|r| r as u32)
+        .filter(|&r| r >= 8000 && r <= 96000)
+        .unwrap_or(22_050)
+}
+
 pub struct SpeechSynthesizer {
+    tts_dir: Option<PathBuf>,
+    voice_id: Mutex<String>,
     active_child: Mutex<Option<Child>>,
+    interrupt: Arc<AtomicBool>,
+}
+
+impl Default for SpeechSynthesizer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SpeechSynthesizer {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tts_dir: None,
+            voice_id: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
+            active_child: Mutex::new(None),
+            interrupt: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_tts_dir(tts_dir: PathBuf) -> Self {
+        Self {
+            tts_dir: Some(tts_dir),
+            voice_id: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
+            active_child: Mutex::new(None),
+            interrupt: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_voice(&self, voice_id: &str) {
+        if voice_id.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.voice_id.lock() {
+            *guard = voice_id.trim().to_string();
+        }
     }
 
     pub fn stop(&self) {
+        self.interrupt.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         }
+    }
+
+    fn resolve_piper_paths(&self) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        let dir = self.tts_dir.as_ref()?;
+        let bin = piper_binary_path(dir);
+        if !bin.is_file() {
+            return None;
+        }
+        let preferred = self
+            .voice_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_TTS_VOICE.to_string());
+        let (onnx, json) = voice_paths(dir, &preferred);
+        if onnx.is_file() && json.is_file() {
+            return Some((bin, onnx, json));
+        }
+        for spec in TTS_VOICES {
+            let (alt_onnx, alt_json) = voice_paths(dir, spec.id);
+            if alt_onnx.is_file() && alt_json.is_file() {
+                return Some((bin, alt_onnx, alt_json));
+            }
+        }
+        None
+    }
+
+    fn speak_with_piper_blocking(
+        &self,
+        bin: &Path,
+        onnx: &Path,
+        json: &Path,
+        clean: &str,
+    ) -> AppResult<()> {
+        use std::io::Write;
+
+        let src_rate = read_piper_sample_rate(json);
+        let piper_dir = bin.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--model",
+            onnx.to_str().unwrap_or_default(),
+            "--config",
+            json.to_str().unwrap_or_default(),
+            "--output_raw",
+            "--sentence_silence",
+            "0.22",
+            "--length_scale",
+            "1.02",
+        ])
+        .current_dir(piper_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+        #[cfg(target_os = "linux")]
+        {
+            let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let joined = if prev.is_empty() {
+                piper_dir.display().to_string()
+            } else {
+                format!("{}:{prev}", piper_dir.display())
+            };
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AppError::io(format!("Failed to launch Piper TTS: {e}")))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AppError::io("Piper stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::io("Piper stdout unavailable"))?;
+
+        {
+            let mut guard = self
+                .active_child
+                .lock()
+                .map_err(|_| AppError::internal("TTS lock poisoned"))?;
+            *guard = Some(child);
+        }
+
+        let input_text = format!("{clean}\n");
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input_text.as_bytes());
+            let _ = stdin.flush();
+        });
+
+        let play_res = play_pcm_stream_via_cpal(stdout, src_rate, &self.interrupt);
+
+        if let Ok(mut guard) = self.active_child.lock() {
+            if let Some(mut c) = guard.take() {
+                if self.interrupt.load(Ordering::SeqCst) {
+                    let _ = c.kill();
+                }
+                let _ = c.wait();
+            }
+        }
+
+        play_res
     }
 
     /// Speaks `text` synchronously (blocks until finished or stopped via `stop()`).
@@ -79,6 +645,23 @@ impl SpeechSynthesizer {
         }
 
         self.stop();
+        self.interrupt.store(false, Ordering::SeqCst);
+
+        if let Some((bin, onnx, json)) = self.resolve_piper_paths() {
+            match self.speak_with_piper_blocking(&bin, &onnx, &json, &clean) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if self.interrupt.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    tracing::warn!(error = %err.message, "Piper neural TTS failed; falling back to system male voice");
+                }
+            }
+        }
+
+        if self.interrupt.load(Ordering::SeqCst) {
+            return Ok(());
+        }
 
         #[cfg(windows)]
         {
@@ -87,9 +670,9 @@ impl SpeechSynthesizer {
             let script = r#"
 Add-Type -AssemblyName System.Speech
 $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$voice = $synth.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1
+$voice = $synth.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Gender -eq 'Male' } | Select-Object -First 1
 if ($voice) { $synth.SelectVoice($voice.VoiceInfo.Name) }
-$synth.Rate = 1
+$synth.Rate = 0
 $text = [Console]::In.ReadToEnd()
 if ($text.Trim().Length -gt 0) { $synth.Speak($text) }
 "#;
@@ -127,11 +710,19 @@ if ($text.Trim().Length -gt 0) { $synth.Speak($text) }
         #[cfg(target_os = "macos")]
         {
             let child = Command::new("say")
-                .arg(&clean)
+                .args(["-v", "Daniel", &clean])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
+                .or_else(|_| {
+                    Command::new("say")
+                        .arg(&clean)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                })
                 .map_err(|e| AppError::io(format!("Failed to start macOS TTS: {e}")))?;
             let mut guard = self
                 .active_child
@@ -168,13 +759,186 @@ if ($text.Trim().Length -gt 0) { $synth.Speak($text) }
     }
 }
 
+fn play_pcm_stream_via_cpal<R: Read + Send + 'static>(
+    mut stdout: R,
+    src_rate: u32,
+    interrupt: &Arc<AtomicBool>,
+) -> AppResult<()> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::SampleFormat;
+
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| AppError::not_found("No audio output device found."))?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| AppError::io(format!("Failed to read audio output config: {e}")))?;
+
+    let sample_format = supported.sample_format();
+    let dst_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+
+    let queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(
+        dst_rate as usize * 2,
+    )));
+    let producer_done = Arc::new(AtomicBool::new(false));
+    let queue_w = queue.clone();
+    let done_w = producer_done.clone();
+    let int_w = interrupt.clone();
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let q = queue.clone();
+            let int_c = interrupt.clone();
+            device.build_output_stream(
+                &supported.into(),
+                move |data: &mut [f32], _| {
+                    let muted = int_c.load(Ordering::SeqCst);
+                    let mut guard = q.lock().ok();
+                    for frame in data.chunks_mut(channels) {
+                        let s = if muted {
+                            0.0
+                        } else {
+                            guard.as_mut().and_then(|g| g.pop_front()).unwrap_or(0.0)
+                        };
+                        for ch in frame {
+                            *ch = s;
+                        }
+                    }
+                },
+                |_| {},
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let q = queue.clone();
+            let int_c = interrupt.clone();
+            device.build_output_stream(
+                &supported.into(),
+                move |data: &mut [i16], _| {
+                    let muted = int_c.load(Ordering::SeqCst);
+                    let mut guard = q.lock().ok();
+                    for frame in data.chunks_mut(channels) {
+                        let s = if muted {
+                            0.0
+                        } else {
+                            guard.as_mut().and_then(|g| g.pop_front()).unwrap_or(0.0)
+                        };
+                        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        for ch in frame {
+                            *ch = v;
+                        }
+                    }
+                },
+                |_| {},
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let q = queue.clone();
+            let int_c = interrupt.clone();
+            device.build_output_stream(
+                &supported.into(),
+                move |data: &mut [u16], _| {
+                    let muted = int_c.load(Ordering::SeqCst);
+                    let mut guard = q.lock().ok();
+                    for frame in data.chunks_mut(channels) {
+                        let s = if muted {
+                            0.0
+                        } else {
+                            guard.as_mut().and_then(|g| g.pop_front()).unwrap_or(0.0)
+                        };
+                        let v = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                        for ch in frame {
+                            *ch = v;
+                        }
+                    }
+                },
+                |_| {},
+                None,
+            )
+        }
+        other => {
+            return Err(AppError::io(format!(
+                "Unsupported output sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| AppError::io(format!("Failed to open audio output stream: {e}")))?;
+
+    stream
+        .play()
+        .map_err(|e| AppError::io(format!("Failed to play audio output stream: {e}")))?;
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut leftover: Option<u8> = None;
+        let max_buffered = (dst_rate as usize).saturating_mul(2);
+
+        loop {
+            if int_w.load(Ordering::SeqCst) {
+                break;
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut mono = Vec::with_capacity(n / 2 + 1);
+                    let mut start = 0;
+                    if let Some(prev) = leftover.take() {
+                        let s = i16::from_le_bytes([prev, buf[0]]) as f32 / 32768.0;
+                        mono.push(s);
+                        start = 1;
+                    }
+                    let slice = &buf[start..n];
+                    let mut chunks = slice.chunks_exact(2);
+                    for c in &mut chunks {
+                        let s = i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0;
+                        mono.push(s);
+                    }
+                    if let Some(&rem) = chunks.remainder().first() {
+                        leftover = Some(rem);
+                    }
+
+                    let resampled = resample_mono_linear(&mono, src_rate, dst_rate);
+                    while !int_w.load(Ordering::SeqCst) {
+                        let len = queue_w.lock().map(|g| g.len()).unwrap_or(0);
+                        if len < max_buffered {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if let Ok(mut g) = queue_w.lock() {
+                        g.extend(resampled);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        done_w.store(true, Ordering::SeqCst);
+    });
+
+    while !interrupt.load(Ordering::SeqCst) {
+        let empty = queue.lock().map(|g| g.is_empty()).unwrap_or(true);
+        if producer_done.load(Ordering::SeqCst) && empty {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    let _ = reader_handle.join();
+    drop(stream);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_linux_tts(clean: &str) -> AppResult<Child> {
-    // Prefer espeak-ng, then espeak, then spd-say
+    // Prefer male US espeak voice (softer, deeper than default), then spd-say male1
     for (bin, args) in [
-        ("espeak-ng", vec!["-v", "en+f3", "-s", "168", "-p", "55", clean]),
-        ("espeak", vec!["-v", "en+f3", "-s", "168", "-p", "55", clean]),
-        ("spd-say", vec!["--wait", clean]),
+        ("espeak-ng", vec!["-v", "en-us+m3", "-s", "155", "-p", "40", clean]),
+        ("espeak", vec!["-v", "en-us+m3", "-s", "155", "-p", "40", clean]),
+        ("spd-say", vec!["--voice-type", "male1", "--wait", clean]),
     ] {
         if let Ok(child) = Command::new(bin)
             .args(&args)
@@ -246,5 +1010,82 @@ mod tests {
             spoken,
             "Schedule You have Team Sync at Calendar. Code block omitted. Done!"
         );
+    }
+
+    #[test]
+    fn tts_voice_catalog_lists_male_voices() {
+        let dir = std::env::temp_dir().join(format!("igris_tts_cat_{}", uuid::Uuid::new_v4()));
+        let voices = tts_voice_catalog(&dir);
+        assert_eq!(voices.len(), 3);
+        assert!(voices.iter().all(|v| v.gender == "male"));
+        assert!(voices.iter().any(|v| v.id == DEFAULT_TTS_VOICE));
+        assert!(voices.iter().all(|v| !v.installed && !v.engine_installed));
+    }
+
+    #[test]
+    fn resamples_pcm_linearly() {
+        let input: Vec<f32> = (0..220).map(|i| (i as f32) / 220.0).collect();
+        let out = resample_mono_linear(&input, 22_050, 44_100);
+        assert_eq!(out.len(), 440);
+        assert!((out[0] - 0.0).abs() < 1e-4);
+        let same = resample_mono_linear(&input, 22_050, 22_050);
+        assert_eq!(same.len(), input.len());
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads Piper runtime + en_US-ryan-medium (~88MB) and synthesizes male PCM"]
+    async fn live_piper_downloads_and_synthesizes_male_voice() {
+        use std::io::Write;
+        let tts_dir = std::env::temp_dir().join("igris_piper_live_test");
+        let _ = std::fs::remove_dir_all(tts_dir.join("voices"));
+        let (_tx, rx) = watch::channel(false);
+        let onnx_path = download_tts_voice(&tts_dir, DEFAULT_TTS_VOICE, |_| {}, rx)
+            .await
+            .expect("download piper + ryan male voice");
+        assert!(onnx_path.is_file());
+        let json_path = onnx_path.with_extension("onnx.json");
+        assert!(json_path.is_file());
+
+        let bin = piper_binary_path(&tts_dir);
+        assert!(bin.is_file());
+        let piper_dir = bin.parent().unwrap();
+
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "--model",
+            onnx_path.to_str().unwrap(),
+            "--config",
+            json_path.to_str().unwrap(),
+            "--output_raw",
+            "--sentence_silence",
+            "0.22",
+        ])
+        .current_dir(piper_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+        #[cfg(target_os = "linux")]
+        cmd.env("LD_LIBRARY_PATH", piper_dir);
+
+        let mut child = cmd.spawn().expect("spawn piper");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"Hello, I am Igris, your local desktop assistant.\n")
+            .unwrap();
+        let output = child.wait_with_output().expect("piper wait output");
+        assert!(output.status.success());
+        assert!(
+            output.stdout.len() > 20_000,
+            "expected > 20KB raw PCM, got {} bytes",
+            output.stdout.len()
+        );
+        let has_signal = output
+            .stdout
+            .chunks_exact(2)
+            .any(|c| i16::from_le_bytes([c[0], c[1]]).abs() > 200);
+        assert!(has_signal, "expected non-silent male PCM output from Piper");
     }
 }

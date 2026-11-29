@@ -66,6 +66,7 @@ impl Database {
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -74,6 +75,15 @@ impl Database {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Flushes and truncates the WAL into the encrypted database file so critical settings
+    /// (e.g. `setup_complete`) survive sudden termination or restarts.
+    pub fn checkpoint(&self) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
         })
     }
 
@@ -184,6 +194,53 @@ mod tests {
         // Plain sqlite3 header check: SQLCipher files do NOT start with "SQLite format 3\0".
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.starts_with(b"SQLite format 3\0"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn settings_persist_across_reopen_after_checkpoint() {
+        let path = temp_db_path("checkpoint_persist");
+        let secrets = InMemorySecretStore::new();
+        {
+            let db = Database::open(&path, &secrets).expect("open fresh db");
+            crate::settings::set_setting(&db, "setup_complete", &serde_json::json!(true)).unwrap();
+            crate::settings::set_setting(&db, "active_model", &serde_json::json!("qwen2.5:7b"))
+                .unwrap();
+            crate::settings::set_setting(
+                &db,
+                "voice_config",
+                &serde_json::json!({
+                    "wake_enabled": true,
+                    "wake_word": "hey igris",
+                    "tts_enabled": true,
+                    "tts_voice": "en_US-ryan-medium",
+                    "show_window_on_wake": true,
+                    "input_device": null,
+                    "vad_threshold": 0.015,
+                    "whisper_model": "small.en"
+                }),
+            )
+            .unwrap();
+            db.checkpoint().expect("checkpoint WAL");
+        }
+
+        let reopened = Database::open(&path, &secrets).expect("reopen encrypted db");
+        assert!(crate::settings::get_setting_bool(&reopened, "setup_complete", false).unwrap());
+        assert_eq!(
+            crate::settings::get_setting_string(&reopened, "active_model")
+                .unwrap()
+                .as_deref(),
+            Some("qwen2.5:7b")
+        );
+        let vcfg = crate::settings::get_setting(&reopened, "voice_config")
+            .unwrap()
+            .expect("voice_config persisted");
+        assert_eq!(vcfg.get("wake_enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            vcfg.get("tts_voice").and_then(|v| v.as_str()),
+            Some("en_US-ryan-medium")
+        );
 
         let _ = std::fs::remove_file(path);
     }

@@ -13,9 +13,10 @@ use igris_core::ollama::types::{
     InstallProgressEvent, InstalledModel, OllamaStatus, PullProgressEvent,
 };
 use igris_core::settings::{get_setting_string, set_setting};
+use igris_core::voice::stt::whisper_model_catalog;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::state::AppState;
+use crate::state::{load_voice_config_sync, AppState};
 
 async fn make_ollama_client(state: &AppState) -> Result<OllamaClient, AppError> {
     let db = state.require_db()?;
@@ -145,13 +146,69 @@ pub async fn delete_model(state: State<'_, AppState>, model: String) -> Result<(
 }
 
 #[tauri::command]
-pub async fn complete_setup(state: State<'_, AppState>, active_model: String) -> Result<(), AppError> {
+pub async fn complete_setup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active_model: String,
+    whisper_model: Option<String>,
+    tts_voice: Option<String>,
+    enable_wake_word: Option<bool>,
+    enable_autostart: Option<bool>,
+) -> Result<(), AppError> {
     let db = state.require_db()?;
-    tokio::task::spawn_blocking(move || {
+    let models_dir = state.models_dir.clone();
+
+    let vcfg = tokio::task::spawn_blocking(move || {
         set_setting(&db, "active_model", &serde_json::json!(active_model))?;
         set_setting(&db, "setup_complete", &serde_json::json!(true))?;
-        Ok::<_, AppError>(())
+
+        let mut vcfg = load_voice_config_sync(&db);
+        let catalog = whisper_model_catalog(&models_dir);
+
+        if let Some(ref req_whisper) = whisper_model {
+            if catalog.iter().any(|m| &m.id == req_whisper && m.installed) {
+                vcfg.whisper_model = req_whisper.clone();
+            }
+        }
+        if !catalog.iter().any(|m| m.id == vcfg.whisper_model && m.installed) {
+            if let Some(best_installed) = ["small.en", "base.en", "tiny.en"]
+                .into_iter()
+                .find(|id| catalog.iter().any(|m| m.id == *id && m.installed))
+            {
+                vcfg.whisper_model = best_installed.to_string();
+            }
+        }
+
+        if let Some(ref voice) = tts_voice {
+            if !voice.trim().is_empty() {
+                vcfg.tts_voice = voice.trim().to_string();
+            }
+        }
+
+        vcfg.tts_enabled = true;
+        vcfg.show_window_on_wake = true;
+
+        let whisper_installed = catalog.iter().any(|m| m.id == vcfg.whisper_model && m.installed);
+        vcfg.wake_enabled = enable_wake_word.unwrap_or(true) && whisper_installed;
+
+        set_setting(&db, "voice_config", &serde_json::to_value(&vcfg)?)?;
+        db.checkpoint()?;
+        Ok::<_, AppError>(vcfg)
     })
     .await
-    .map_err(|e| AppError::internal(e.to_string()))?
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    state.tts.set_voice(&vcfg.tts_voice);
+    if vcfg.wake_enabled {
+        state.voice_ctrl.start_wake_loop(vcfg);
+    }
+
+    if enable_autostart.unwrap_or(true) {
+        use tauri_plugin_autostart::ManagerExt;
+        if let Err(err) = app.autolaunch().enable() {
+            tracing::warn!(error = %err, "Failed to enable autostart during setup");
+        }
+    }
+
+    Ok(())
 }

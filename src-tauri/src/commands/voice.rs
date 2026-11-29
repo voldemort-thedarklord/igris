@@ -1,8 +1,14 @@
 use igris_core::error::AppError;
+use igris_core::hardware::detect_hardware;
 use igris_core::settings::set_setting;
 use igris_core::voice::audio::{list_input_devices, AudioDeviceInfo};
-use igris_core::voice::stt::{download_whisper_model as core_download, whisper_model_catalog};
-use igris_core::voice::{VoiceConfig, VoiceModelProgressEvent, VoiceState, WhisperModelInfo};
+use igris_core::voice::stt::{
+    download_whisper_model as core_download, pick_best_whisper_model, whisper_model_catalog,
+};
+use igris_core::voice::tts::{download_tts_voice as core_download_tts, tts_voice_catalog};
+use igris_core::voice::{
+    TtsVoiceInfo, VoiceConfig, VoiceModelProgressEvent, VoiceState, WhisperModelInfo,
+};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::watch;
 
@@ -24,11 +30,14 @@ pub async fn set_voice_config(
     let db = state.require_db()?;
     let cfg_clone = config.clone();
     tokio::task::spawn_blocking(move || {
-        set_setting(&db, "voice_config", &serde_json::to_value(&cfg_clone)?)
+        set_setting(&db, "voice_config", &serde_json::to_value(&cfg_clone)?)?;
+        let _ = db.checkpoint();
+        Ok::<_, AppError>(())
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
 
+    state.tts.set_voice(&config.tts_voice);
     if config.wake_enabled {
         state.voice_ctrl.start_wake_loop(config.clone());
     } else {
@@ -146,4 +155,55 @@ pub async fn toggle_wake_word(
         state.voice_ctrl.stop();
     }
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn get_recommended_whisper_model() -> Result<String, AppError> {
+    tokio::task::spawn_blocking(|| {
+        let hw = detect_hardware();
+        pick_best_whisper_model(&hw).to_string()
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn list_tts_voices(state: State<'_, AppState>) -> Vec<TtsVoiceInfo> {
+    tts_voice_catalog(&state.tts_dir)
+}
+
+#[tauri::command]
+pub async fn download_tts_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    voice_id: String,
+) -> Result<(), AppError> {
+    let (tx, rx) = watch::channel(false);
+    {
+        let mut slot = state.tts_download_cancel.lock().await;
+        *slot = Some(tx);
+    }
+
+    let tts_dir = state.tts_dir.clone();
+    let app_c = app.clone();
+    let res = core_download_tts(
+        &tts_dir,
+        &voice_id,
+        move |ev: VoiceModelProgressEvent| {
+            let _ = app_c.emit("voice://tts-progress", ev);
+        },
+        rx,
+    )
+    .await;
+
+    *state.tts_download_cancel.lock().await = None;
+    res.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn cancel_tts_download(state: State<'_, AppState>) -> Result<(), AppError> {
+    if let Some(tx) = state.tts_download_cancel.lock().await.as_ref() {
+        let _ = tx.send(true);
+    }
+    Ok(())
 }

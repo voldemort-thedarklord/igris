@@ -5,27 +5,34 @@ import { events } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
 import type { AudioDeviceInfo } from "../../bindings/AudioDeviceInfo";
+import type { TtsVoiceInfo } from "../../bindings/TtsVoiceInfo";
 import type { VoiceConfig } from "../../bindings/VoiceConfig";
 import type { WhisperModelInfo } from "../../bindings/WhisperModelInfo";
 
 export function VoiceSettings() {
   const [config, setConfig] = useState<VoiceConfig | null>(null);
   const [models, setModels] = useState<WhisperModelInfo[]>([]);
+  const [voices, setVoices] = useState<TtsVoiceInfo[]>([]);
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [dlPct, setDlPct] = useState<number | null>(null);
   const [dlStatus, setDlStatus] = useState("");
+  const [downloadingVoiceId, setDownloadingVoiceId] = useState<string | null>(null);
+  const [ttsPct, setTtsPct] = useState<number | null>(null);
+  const [ttsStatus, setTtsStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const loadAll = async () => {
     try {
-      const [cfg, mods, devs] = await Promise.all([
+      const [cfg, mods, ttsList, devs] = await Promise.all([
         api.getVoiceConfig(),
         api.listWhisperModels(),
+        api.listTtsVoices(),
         api.listAudioInputs().catch(() => [] as AudioDeviceInfo[]),
       ]);
       setConfig(cfg);
       setModels(mods);
+      setVoices(ttsList);
       setDevices(devs);
     } catch (err) {
       setError(normalizeError(err).message);
@@ -35,6 +42,7 @@ export function VoiceSettings() {
   useEffect(() => {
     void loadAll();
     let unlisten: (() => void) | undefined;
+    let unlistenTts: (() => void) | undefined;
     void events
       .onVoiceModelProgress((ev) => {
         setDlStatus(ev.status);
@@ -47,7 +55,22 @@ export function VoiceSettings() {
       .then((fn) => {
         unlisten = fn;
       });
-    return () => unlisten?.();
+    void events
+      .onTtsProgress((ev) => {
+        setTtsStatus(ev.status);
+        if (ev.total_bytes && ev.total_bytes > 0) {
+          setTtsPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+        } else {
+          setTtsPct(null);
+        }
+      })
+      .then((fn) => {
+        unlistenTts = fn;
+      });
+    return () => {
+      unlisten?.();
+      unlistenTts?.();
+    };
   }, []);
 
   const updateConfig = async (patch: Partial<VoiceConfig>) => {
@@ -75,6 +98,21 @@ export function VoiceSettings() {
       setError(normalizeError(err).message);
     } finally {
       setDownloadingId(null);
+    }
+  };
+
+  const handleDownloadVoice = async (voiceId: string) => {
+    setDownloadingVoiceId(voiceId);
+    setError(null);
+    setTtsPct(null);
+    setTtsStatus(`Downloading ${voiceId}...`);
+    try {
+      await api.downloadTtsVoice(voiceId);
+      await loadAll();
+    } catch (err) {
+      setError(normalizeError(err).message);
+    } finally {
+      setDownloadingVoiceId(null);
     }
   };
 
@@ -184,6 +222,74 @@ export function VoiceSettings() {
         })}
 
         {downloadingId && <ProgressBar value={dlPct} label={dlStatus} />}
+      </div>
+
+      {/* Neural Male Voice (Piper TTS) */}
+      <div className="space-y-2 border-t border-border pt-4">
+        <div className="text-xs font-medium text-muted">Neural Male Voice (Piper TTS)</div>
+        {voices.map((v) => {
+          const isSelected = config.tts_voice === v.id;
+          return (
+            <div
+              key={v.id}
+              className="flex items-center justify-between rounded-xl border border-border bg-surface-2 px-3.5 py-2.5 text-xs"
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-text">{v.label}</span>
+                  {v.installed && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
+                      Installed
+                    </span>
+                  )}
+                  {isSelected && (
+                    <span className="rounded-full bg-accent/20 px-2 py-0.5 text-[10px] text-accent">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted">
+                  ~{formatBytes(v.approx_size_bytes)}
+                  {!v.engine_installed && !v.installed ? " · includes Piper runtime (~25 MB)" : ""}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {!v.installed ? (
+                  downloadingVoiceId === v.id ? (
+                    <button
+                      type="button"
+                      onClick={() => void api.cancelTtsDownload()}
+                      className="rounded-lg border border-border px-2.5 py-1 text-text hover:bg-bg"
+                    >
+                      Cancel
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={downloadingVoiceId !== null}
+                      onClick={() => void handleDownloadVoice(v.id)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 font-medium text-bg hover:opacity-90 disabled:opacity-50"
+                    >
+                      <Download className="h-3 w-3" /> Download
+                    </button>
+                  )
+                ) : (
+                  !isSelected && (
+                    <button
+                      type="button"
+                      onClick={() => void updateConfig({ tts_voice: v.id })}
+                      className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-text hover:bg-bg"
+                    >
+                      <Check className="h-3 w-3" /> Use
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {downloadingVoiceId && <ProgressBar value={ttsPct} label={ttsStatus} />}
       </div>
 
       {/* Controls */}

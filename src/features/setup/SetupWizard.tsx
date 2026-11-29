@@ -18,8 +18,11 @@ import type { ModelRecommendation } from "../../bindings/ModelRecommendation";
 import type { CatalogModel } from "../../bindings/CatalogModel";
 import type { InstalledModel } from "../../bindings/InstalledModel";
 import type { DiskCheckResult } from "../../bindings/DiskCheckResult";
+import type { WhisperModelInfo } from "../../bindings/WhisperModelInfo";
+import type { TtsVoiceInfo } from "../../bindings/TtsVoiceInfo";
 
 type WizardStep = "welcome" | "ollama" | "hardware" | "model" | "pull" | "done";
+type PullStage = "ollama" | "whisper" | "tts";
 
 interface SetupWizardProps {
   platform: string;
@@ -37,10 +40,21 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
   const [customTag, setCustomTag] = useState("");
   const [diskCheck, setDiskCheck] = useState<DiskCheckResult | null>(null);
 
+  const [whisperModels, setWhisperModels] = useState<WhisperModelInfo[]>([]);
+  const [recommendedWhisper, setRecommendedWhisper] = useState("base.en");
+  const [selectedWhisper, setSelectedWhisper] = useState("base.en");
+  const [ttsVoices, setTtsVoices] = useState<TtsVoiceInfo[]>([]);
+  const [selectedTtsVoice, setSelectedTtsVoice] = useState("en_US-ryan-medium");
+  const [enableWakeWord, setEnableWakeWord] = useState(true);
+  const [enableAutostart, setEnableAutostart] = useState(true);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [installMsg, setInstallMsg] = useState("");
   const [installPct, setInstallPct] = useState<number | null>(null);
+  const [pullStage, setPullStage] = useState<PullStage>("ollama");
+  const [ollamaDone, setOllamaDone] = useState(false);
+  const [setupSaved, setSetupSaved] = useState(false);
   const [pullMsg, setPullMsg] = useState("");
   const [pullPct, setPullPct] = useState<number | null>(null);
 
@@ -49,6 +63,8 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
   useEffect(() => {
     let unlistenInstall: (() => void) | undefined;
     let unlistenPull: (() => void) | undefined;
+    let unlistenWhisper: (() => void) | undefined;
+    let unlistenTts: (() => void) | undefined;
 
     void events
       .onInstallProgress((ev) => {
@@ -76,9 +92,37 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
         unlistenPull = fn;
       });
 
+    void events
+      .onVoiceModelProgress((ev) => {
+        setPullMsg(`Whisper (${ev.model_id}): ${ev.status}`);
+        if (ev.total_bytes && ev.total_bytes > 0) {
+          setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+        } else {
+          setPullPct(null);
+        }
+      })
+      .then((fn) => {
+        unlistenWhisper = fn;
+      });
+
+    void events
+      .onTtsProgress((ev) => {
+        setPullMsg(`Neural voice (${ev.model_id}): ${ev.status}`);
+        if (ev.total_bytes && ev.total_bytes > 0) {
+          setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+        } else {
+          setPullPct(null);
+        }
+      })
+      .then((fn) => {
+        unlistenTts = fn;
+      });
+
     return () => {
       unlistenInstall?.();
       unlistenPull?.();
+      unlistenWhisper?.();
+      unlistenTts?.();
     };
   }, []);
 
@@ -118,17 +162,24 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
     setBusy(true);
     setError(null);
     try {
-      const [h, r, cat, inst] = await Promise.all([
+      const [h, r, cat, inst, bestWhisper, wModels, tVoices] = await Promise.all([
         api.getHardwareInfo(),
         api.getModelRecommendation(),
         api.getModelCatalog(),
         api.listInstalledModels().catch(() => [] as InstalledModel[]),
+        api.getRecommendedWhisperModel().catch(() => "base.en"),
+        api.listWhisperModels().catch(() => [] as WhisperModelInfo[]),
+        api.listTtsVoices().catch(() => [] as TtsVoiceInfo[]),
       ]);
       setHw(h);
       setRec(r);
       setCatalog(cat);
       setInstalled(inst);
       setSelectedModel(r.model.tag);
+      setRecommendedWhisper(bestWhisper);
+      setSelectedWhisper(bestWhisper);
+      setWhisperModels(wModels);
+      setTtsVoices(tVoices);
       setStep("hardware");
     } catch (err) {
       setError(normalizeError(err).message);
@@ -151,21 +202,75 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
   const isAlreadyInstalled = (tag: string) =>
     installed.some((m) => m.name === tag || m.name === `${tag}:latest`);
 
+  const isWhisperInstalled = (id: string) =>
+    whisperModels.some((m) => m.id === id && m.installed);
+
+  const isVoiceInstalled = (id: string) =>
+    ttsVoices.some((v) => v.id === id && v.installed);
+
+  const persistCompletion = async () => {
+    await api.completeSetup({
+      activeModel: activeTag,
+      whisperModel: selectedWhisper,
+      ttsVoice: selectedTtsVoice,
+      enableWakeWord,
+      enableAutostart,
+    });
+    setSetupSaved(true);
+  };
+
   const handlePullOrContinue = async () => {
     if (!activeTag) return;
-    if (isAlreadyInstalled(activeTag)) {
-      setStep("done");
-      return;
-    }
-    setStep("pull");
+    const needOllama = !isAlreadyInstalled(activeTag);
+    const needWhisper = !isWhisperInstalled(selectedWhisper);
+    const needTts = !isVoiceInstalled(selectedTtsVoice);
+
     setBusy(true);
     setError(null);
-    setPullPct(null);
-    setPullMsg(`Pulling ${activeTag}...`);
+
+    if (!needOllama && !needWhisper && !needTts) {
+      try {
+        await persistCompletion();
+        setStep("done");
+      } catch (err) {
+        setError(normalizeError(err).message);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    setStep("pull");
     try {
-      await api.pullModel(activeTag);
-      const inst = await api.listInstalledModels().catch(() => [] as InstalledModel[]);
-      setInstalled(inst);
+      if (needOllama) {
+        setPullStage("ollama");
+        setPullPct(null);
+        setPullMsg(`Pulling Ollama model ${activeTag}...`);
+        await api.pullModel(activeTag);
+        const inst = await api.listInstalledModels().catch(() => [] as InstalledModel[]);
+        setInstalled(inst);
+      }
+      setOllamaDone(true);
+
+      if (!isWhisperInstalled(selectedWhisper)) {
+        setPullStage("whisper");
+        setPullPct(null);
+        setPullMsg(`Downloading Whisper ${selectedWhisper} for wake word & speech...`);
+        await api.downloadWhisperModel(selectedWhisper);
+        const wMods = await api.listWhisperModels().catch(() => [] as WhisperModelInfo[]);
+        setWhisperModels(wMods);
+      }
+
+      if (!isVoiceInstalled(selectedTtsVoice)) {
+        setPullStage("tts");
+        setPullPct(null);
+        setPullMsg(`Downloading natural male voice (${selectedTtsVoice})...`);
+        await api.downloadTtsVoice(selectedTtsVoice);
+        const tVs = await api.listTtsVoices().catch(() => [] as TtsVoiceInfo[]);
+        setTtsVoices(tVs);
+      }
+
+      await persistCompletion();
       setStep("done");
     } catch (err) {
       setError(normalizeError(err).message);
@@ -174,11 +279,24 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
     }
   };
 
+  const handleCancelActiveDownload = () => {
+    if (pullStage === "ollama") {
+      void api.cancelPull();
+    } else if (pullStage === "whisper") {
+      void api.cancelWhisperDownload();
+    } else {
+      void api.cancelTtsDownload();
+    }
+    setStep("model");
+  };
+
   const handleFinish = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api.completeSetup(activeTag);
+      if (!setupSaved) {
+        await persistCompletion();
+      }
       await onComplete();
     } catch (err) {
       setError(normalizeError(err).message);
@@ -340,6 +458,12 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
               </div>
             </div>
 
+            <div className="rounded-xl border border-border bg-bg p-3.5 text-xs text-muted">
+              Recommended voice stack: Whisper{" "}
+              <strong className="text-text">{recommendedWhisper}</strong> + Neural Male Voice{" "}
+              <strong className="text-text">Ryan</strong>.
+            </div>
+
             <div className="flex justify-end">
               <button
                 type="button"
@@ -397,6 +521,70 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
               />
             </div>
 
+            <div className="space-y-3 rounded-xl border border-border bg-bg p-3.5 text-xs">
+              <div className="font-medium text-text">Voice &amp; Background Defaults</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-muted" htmlFor="setup-whisper-select">
+                    Speech model (Whisper)
+                  </label>
+                  <select
+                    id="setup-whisper-select"
+                    value={selectedWhisper}
+                    onChange={(e) => setSelectedWhisper(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-2 text-text"
+                  >
+                    {whisperModels.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.id}
+                        {w.id === recommendedWhisper ? " ★ Best" : ""}
+                        {w.installed ? " ✓" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-muted" htmlFor="setup-voice-select">
+                    Assistant voice
+                  </label>
+                  <select
+                    id="setup-voice-select"
+                    value={selectedTtsVoice}
+                    onChange={(e) => setSelectedTtsVoice(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-2 text-text"
+                  >
+                    {ttsVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                        {v.installed ? " ✓" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 pt-1">
+                <span className="text-muted">Enable background wake word (&ldquo;Hey Igris&rdquo;)</span>
+                <input
+                  type="checkbox"
+                  checked={enableWakeWord}
+                  onChange={(e) => setEnableWakeWord(e.target.checked)}
+                  className="h-4 w-4 accent-[#7C9CFF]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3">
+                <span className="text-muted">Run Igris in background at startup</span>
+                <input
+                  type="checkbox"
+                  checked={enableAutostart}
+                  onChange={(e) => setEnableAutostart(e.target.checked)}
+                  className="h-4 w-4 accent-[#7C9CFF]"
+                />
+              </label>
+            </div>
+
             {diskCheck && !isAlreadyInstalled(activeTag) && (
               <div
                 className={`rounded-xl border p-3 text-xs ${
@@ -425,7 +613,11 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
                 onClick={() => void handlePullOrContinue()}
                 className="rounded-xl bg-accent px-5 py-2 text-xs font-medium text-bg hover:opacity-90 disabled:opacity-40"
               >
-                {isAlreadyInstalled(activeTag) ? "Use installed model" : `Download ${activeTag}`}
+                {isAlreadyInstalled(activeTag) &&
+                isWhisperInstalled(selectedWhisper) &&
+                isVoiceInstalled(selectedTtsVoice)
+                  ? "Finish Setup"
+                  : "Download & Finish Setup"}
               </button>
             </div>
           </div>
@@ -434,9 +626,15 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
         {step === "pull" && (
           <div className="space-y-5">
             <div>
-              <h2 className="text-sm font-medium text-text">Downloading {activeTag}</h2>
+              <h2 className="text-sm font-medium text-text">
+                {pullStage === "ollama"
+                  ? `1/3 Downloading ${activeTag}`
+                  : pullStage === "whisper"
+                  ? `2/3 Downloading Whisper (${selectedWhisper})`
+                  : `3/3 Downloading Male Neural Voice (${selectedTtsVoice})`}
+              </h2>
               <p className="mt-1 text-xs text-muted">
-                Pulling weights via local Ollama daemon. You can cancel or retry if interrupted.
+                Installing local AI, speech recognition, and neural voice assets. This runs once.
               </p>
             </div>
 
@@ -445,23 +643,33 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
             <div className="flex items-center justify-between pt-2">
               <button
                 type="button"
-                onClick={() => {
-                  void api.cancelPull();
-                  setStep("model");
-                }}
+                onClick={handleCancelActiveDownload}
                 className="rounded-xl border border-border px-4 py-2 text-xs text-text hover:bg-surface-2"
               >
                 Cancel
               </button>
-              {error && (
-                <button
-                  type="button"
-                  onClick={() => void handlePullOrContinue()}
-                  className="rounded-xl bg-accent px-4 py-2 text-xs font-medium text-bg hover:opacity-90"
-                >
-                  Retry
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {error && ollamaDone && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleFinish()}
+                    className="rounded-xl border border-border px-4 py-2 text-xs text-text hover:bg-surface-2"
+                  >
+                    Skip voice &amp; open Igris
+                  </button>
+                )}
+                {error && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handlePullOrContinue()}
+                    className="rounded-xl bg-accent px-4 py-2 text-xs font-medium text-bg hover:opacity-90"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -472,9 +680,25 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
               <CheckCircle2 className="h-5 w-5" />
               <h2 className="text-sm font-medium">Igris is ready</h2>
             </div>
+            <div className="space-y-1.5 rounded-xl border border-border bg-surface-2 p-4 text-xs text-muted">
+              <div>
+                Chat model: <code className="text-text">{activeTag}</code>
+              </div>
+              <div>
+                Speech model: <code className="text-text">{selectedWhisper}</code>
+              </div>
+              <div>
+                Voice: <code className="text-text">{selectedTtsVoice}</code>
+              </div>
+              <div>
+                Wake word (“Hey Igris”):{" "}
+                <span className="text-text">{enableWakeWord ? "Enabled" : "Off"}</span> · Startup
+                background mode: <span className="text-text">{enableAutostart ? "On" : "Off"}</span>
+              </div>
+            </div>
             <p className="text-xs text-muted">
-              Active model set to <code>{activeTag}</code>. You can switch, pull, or remove models
-              anytime in Settings.
+              One-time setup is saved. You can switch models directly in Chat or customize voice in
+              Settings anytime.
             </p>
             <div className="flex justify-end">
               <button

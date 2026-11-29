@@ -31,6 +31,10 @@ export const events = {
     cb: (ev: VoiceModelProgressEvent) => void
   ): Promise<UnlistenFn> =>
     listen<VoiceModelProgressEvent>("voice://model-progress", (e) => cb(e.payload)),
+  onTtsProgress: (
+    cb: (ev: VoiceModelProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<VoiceModelProgressEvent>("voice://tts-progress", (e) => cb(e.payload)),
   onVoiceCommand: (cb: (ev: VoiceCommandEvent) => void): Promise<UnlistenFn> =>
     listen<VoiceCommandEvent>("voice://command", (e) => cb(e.payload)),
 };

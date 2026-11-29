@@ -1,5 +1,5 @@
 use igris_core::error::AppError;
-use igris_core::settings::{get_setting_bool, get_setting_string, AppInfo};
+use igris_core::settings::{get_setting_bool, get_setting_string, set_setting, AppInfo};
 use tauri::State;
 
 use crate::state::AppState;
@@ -8,8 +8,17 @@ use crate::state::AppState;
 pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, AppError> {
     let db = state.require_db()?;
     let (setup_complete, active_model) = tokio::task::spawn_blocking(move || {
-        let setup_complete = get_setting_bool(&db, "setup_complete", false)?;
+        let mut setup_complete = get_setting_bool(&db, "setup_complete", false)?;
         let active_model = get_setting_string(&db, "active_model")?;
+        if !setup_complete
+            && active_model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+        {
+            set_setting(&db, "setup_complete", &serde_json::json!(true))?;
+            let _ = db.checkpoint();
+            setup_complete = true;
+        }
         Ok::<_, AppError>((setup_complete, active_model))
     })
     .await

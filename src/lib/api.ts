@@ -27,6 +27,7 @@ import type { VoiceConfig } from "../bindings/VoiceConfig";
 import type { VoiceState } from "../bindings/VoiceState";
 import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
 import type { WhisperModelInfo } from "../bindings/WhisperModelInfo";
+import type { TtsVoiceInfo } from "../bindings/TtsVoiceInfo";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -62,7 +63,13 @@ export const api = {
   pullModel: (model: string) => invoke<void>("pull_model", { model }),
   cancelPull: () => invoke<void>("cancel_pull"),
   deleteModel: (model: string) => invoke<void>("delete_model", { model }),
-  completeSetup: (activeModel: string) => invoke<void>("complete_setup", { activeModel }),
+  completeSetup: (args: {
+    activeModel: string;
+    whisperModel?: string;
+    ttsVoice?: string;
+    enableWakeWord?: boolean;
+    enableAutostart?: boolean;
+  }) => invoke<void>("complete_setup", args),
 
   // Chat & Agent (M3)
   listConversations: () => invoke<Conversation[]>("list_conversations"),
@@ -161,4 +168,8 @@ export const api = {
   stopSpeaking: () => invoke<void>("stop_speaking"),
   toggleWakeWord: (enabled: boolean) =>
     invoke<VoiceConfig>("toggle_wake_word", { enabled }),
+  getRecommendedWhisperModel: () => invoke<string>("get_recommended_whisper_model"),
+  listTtsVoices: () => invoke<TtsVoiceInfo[]>("list_tts_voices"),
+  downloadTtsVoice: (voiceId: string) => invoke<void>("download_tts_voice", { voiceId }),
+  cancelTtsDownload: () => invoke<void>("cancel_tts_download"),
 };
