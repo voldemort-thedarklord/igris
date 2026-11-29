@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
-import { events } from "../../lib/events";
+import { events, subscribeEvent } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
 import { DarkSelect } from "../../components/DarkSelect";
@@ -62,68 +62,47 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
   const activeTag = (customTag.trim() || selectedModel).trim();
 
   useEffect(() => {
-    let unlistenInstall: (() => void) | undefined;
-    let unlistenPull: (() => void) | undefined;
-    let unlistenWhisper: (() => void) | undefined;
-    let unlistenTts: (() => void) | undefined;
+    const unlistenInstall = subscribeEvent(events.onInstallProgress, (ev) => {
+      setInstallMsg(ev.message);
+      if (ev.downloaded_bytes !== null && ev.total_bytes) {
+        setInstallPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+      } else {
+        setInstallPct(null);
+      }
+    });
 
-    void events
-      .onInstallProgress((ev) => {
-        setInstallMsg(ev.message);
-        if (ev.downloaded_bytes !== null && ev.total_bytes) {
-          setInstallPct((ev.downloaded_bytes / ev.total_bytes) * 100);
-        } else {
-          setInstallPct(null);
-        }
-      })
-      .then((fn) => {
-        unlistenInstall = fn;
-      });
+    const unlistenPull = subscribeEvent(events.onPullProgress, (ev) => {
+      setPullMsg(ev.status);
+      if (ev.completed !== null && ev.total && ev.total > 0) {
+        setPullPct((ev.completed / ev.total) * 100);
+      } else {
+        setPullPct(null);
+      }
+    });
 
-    void events
-      .onPullProgress((ev) => {
-        setPullMsg(ev.status);
-        if (ev.completed !== null && ev.total && ev.total > 0) {
-          setPullPct((ev.completed / ev.total) * 100);
-        } else {
-          setPullPct(null);
-        }
-      })
-      .then((fn) => {
-        unlistenPull = fn;
-      });
+    const unlistenWhisper = subscribeEvent(events.onVoiceModelProgress, (ev) => {
+      setPullMsg(`Whisper (${ev.model_id}): ${ev.status}`);
+      if (ev.total_bytes && ev.total_bytes > 0) {
+        setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+      } else {
+        setPullPct(null);
+      }
+    });
 
-    void events
-      .onVoiceModelProgress((ev) => {
-        setPullMsg(`Whisper (${ev.model_id}): ${ev.status}`);
-        if (ev.total_bytes && ev.total_bytes > 0) {
-          setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
-        } else {
-          setPullPct(null);
-        }
-      })
-      .then((fn) => {
-        unlistenWhisper = fn;
-      });
-
-    void events
-      .onTtsProgress((ev) => {
-        setPullMsg(`Neural voice (${ev.model_id}): ${ev.status}`);
-        if (ev.total_bytes && ev.total_bytes > 0) {
-          setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
-        } else {
-          setPullPct(null);
-        }
-      })
-      .then((fn) => {
-        unlistenTts = fn;
-      });
+    const unlistenTts = subscribeEvent(events.onTtsProgress, (ev) => {
+      setPullMsg(`Neural voice (${ev.model_id}): ${ev.status}`);
+      if (ev.total_bytes && ev.total_bytes > 0) {
+        setPullPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+      } else {
+        setPullPct(null);
+      }
+    });
 
     return () => {
-      unlistenInstall?.();
-      unlistenPull?.();
-      unlistenWhisper?.();
-      unlistenTts?.();
+      unlistenInstall();
+      unlistenPull();
+      unlistenWhisper();
+      unlistenTts();
     };
   }, []);
 

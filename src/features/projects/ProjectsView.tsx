@@ -21,7 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
-import { events } from "../../lib/events";
+import { events, subscribeEvent } from "../../lib/events";
 import { Modal } from "../../components/Modal";
 import type { ProjectRecord } from "../../bindings/ProjectRecord";
 import type { ProjectFileEntry } from "../../bindings/ProjectFileEntry";
@@ -101,19 +101,13 @@ export function ProjectsView() {
   }, [activeProj?.id]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void events
-      .onProjectCommandOutput((ev) => {
-        if (activeProj && ev.project_id !== activeProj.id) return;
-        setLogs((prev) => [...prev.slice(-199), `[${ev.stream}] ${ev.line}`]);
-        if (ev.dev_url) {
-          setPreviewUrl(ev.dev_url);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      });
-    return () => unlisten?.();
+    return subscribeEvent(events.onProjectCommandOutput, (ev) => {
+      if (activeProj && ev.project_id !== activeProj.id) return;
+      setLogs((prev) => [...prev.slice(-199), `[${ev.stream}] ${ev.line}`]);
+      if (ev.dev_url) {
+        setPreviewUrl(ev.dev_url);
+      }
+    });
   }, [activeProj?.id]);
 
   const handleOpenFile = async (projectId: string, path: string) => {

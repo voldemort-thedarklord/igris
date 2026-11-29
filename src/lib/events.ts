@@ -12,6 +12,27 @@ export interface VoiceCommandEvent {
   transcript: string;
 }
 
+export function subscribeEvent<T>(
+  register: (cb: (ev: T) => void) => Promise<UnlistenFn>,
+  cb: (ev: T) => void
+): () => void {
+  let active = true;
+  let unlisten: UnlistenFn | undefined;
+  void register((ev) => {
+    if (active) cb(ev);
+  }).then((fn) => {
+    if (!active) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+  return () => {
+    active = false;
+    unlisten?.();
+  };
+}
+
 export const events = {
   onInstallProgress: (cb: (ev: InstallProgressEvent) => void): Promise<UnlistenFn> =>
     listen<InstallProgressEvent>("setup://install-progress", (e) => cb(e.payload)),

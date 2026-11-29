@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, Mic, Volume2 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
-import { events } from "../../lib/events";
+import { events, subscribeEvent } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
 import { DarkSelect } from "../../components/DarkSelect";
@@ -84,64 +84,42 @@ export function VoiceSettings() {
   useEffect(() => {
     mountedRef.current = true;
     void loadAll();
-    let isMounted = true;
-    let unlisten: (() => void) | undefined;
-    let unlistenTts: (() => void) | undefined;
-    void events
-      .onVoiceModelProgress((ev) => {
-        if (!isMounted) return;
-        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
-          setDownloadingId(null);
-          setDlPct(null);
-          setDlStatus("");
-          void loadAll();
-          return;
-        }
-        setDownloadingId(ev.model_id);
-        setDlStatus(formatProgressLabel(ev));
-        if (ev.total_bytes && ev.total_bytes > 0) {
-          setDlPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
-        } else {
-          setDlPct(null);
-        }
-      })
-      .then((fn) => {
-        if (!isMounted) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
-    void events
-      .onTtsProgress((ev) => {
-        if (!isMounted) return;
-        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
-          setDownloadingVoiceId(null);
-          setTtsPct(null);
-          setTtsStatus("");
-          void loadAll();
-          return;
-        }
-        setDownloadingVoiceId(ev.model_id);
-        setTtsStatus(formatProgressLabel(ev));
-        if (ev.total_bytes && ev.total_bytes > 0) {
-          setTtsPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
-        } else {
-          setTtsPct(null);
-        }
-      })
-      .then((fn) => {
-        if (!isMounted) {
-          fn();
-          return;
-        }
-        unlistenTts = fn;
-      });
+    const unlisten = subscribeEvent(events.onVoiceModelProgress, (ev) => {
+      if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
+        setDownloadingId(null);
+        setDlPct(null);
+        setDlStatus("");
+        void loadAll();
+        return;
+      }
+      setDownloadingId(ev.model_id);
+      setDlStatus(formatProgressLabel(ev));
+      if (ev.total_bytes && ev.total_bytes > 0) {
+        setDlPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
+      } else {
+        setDlPct(null);
+      }
+    });
+    const unlistenTts = subscribeEvent(events.onTtsProgress, (ev) => {
+      if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
+        setDownloadingVoiceId(null);
+        setTtsPct(null);
+        setTtsStatus("");
+        void loadAll();
+        return;
+      }
+      setDownloadingVoiceId(ev.model_id);
+      setTtsStatus(formatProgressLabel(ev));
+      if (ev.total_bytes && ev.total_bytes > 0) {
+        setTtsPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
+      } else {
+        setTtsPct(null);
+      }
+    });
     return () => {
-      isMounted = false;
       mountedRef.current = false;
-      unlisten?.();
-      unlistenTts?.();
+      unlisten();
+      unlistenTts();
     };
   }, [loadAll]);
 

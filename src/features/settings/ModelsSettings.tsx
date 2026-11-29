@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Download, RefreshCw, Trash2 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
-import { events } from "../../lib/events";
+import { events, subscribeEvent } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
 import { Modal } from "../../components/Modal";
@@ -40,20 +40,14 @@ export function ModelsSettings({ activeModel, onActiveChanged }: ModelsSettingsP
 
   useEffect(() => {
     void refresh();
-    let unlisten: (() => void) | undefined;
-    void events
-      .onPullProgress((ev) => {
-        setPullStatus(ev.status);
-        if (ev.completed !== null && ev.total && ev.total > 0) {
-          setPullPct((ev.completed / ev.total) * 100);
-        } else {
-          setPullPct(null);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      });
-    return () => unlisten?.();
+    return subscribeEvent(events.onPullProgress, (ev) => {
+      setPullStatus(ev.status);
+      if (ev.completed !== null && ev.total && ev.total > 0) {
+        setPullPct((ev.completed / ev.total) * 100);
+      } else {
+        setPullPct(null);
+      }
+    });
   }, []);
 
   const handleSetActive = async (name: string) => {

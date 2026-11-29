@@ -156,9 +156,14 @@ pub fn run() {
                                         transcript: transcript.clone(),
                                     },
                                 );
-                                if let Err(err) =
-                                    commands::chat::launch_agent_turn(app_bg.clone(), cid, transcript, true)
-                                        .await
+                                if let Err(err) = commands::chat::launch_agent_turn(
+                                    app_bg.clone(),
+                                    cid,
+                                    transcript,
+                                    true,
+                                    None,
+                                )
+                                .await
                                 {
                                     tracing::warn!(error = %err.message, "Voice turn failed to start");
                                 }

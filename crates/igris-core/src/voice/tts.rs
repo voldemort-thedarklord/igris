@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -648,11 +648,61 @@ fn read_piper_sample_rate(json_path: &Path) -> u32 {
         .unwrap_or(22_050)
 }
 
+#[derive(Default)]
+struct ActivePlayback {
+    child: Option<Child>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+struct SpeakerGuard<'a>(&'a AtomicUsize);
+
+impl<'a> SpeakerGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for SpeakerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct PlaybackSlot<'a> {
+    synth: &'a SpeechSynthesizer,
+    pub(crate) cancel: Arc<AtomicBool>,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Drop for PlaybackSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.synth.state.lock() {
+            if let Some(mut c) = guard.child.take() {
+                if self.cancel.load(Ordering::SeqCst) {
+                    let _ = c.kill();
+                }
+                let _ = c.wait();
+            }
+            if guard
+                .cancel
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+            {
+                guard.cancel = None;
+            }
+        }
+    }
+}
+
 pub struct SpeechSynthesizer {
     tts_dir: Option<PathBuf>,
     voice_id: Mutex<String>,
-    active_child: Mutex<Option<Child>>,
-    interrupt: Arc<AtomicBool>,
+    playback_lock: Mutex<()>,
+    state: Mutex<ActivePlayback>,
+    generation: AtomicU64,
+    active_speakers: AtomicUsize,
+    last_interrupted: AtomicBool,
 }
 
 impl Default for SpeechSynthesizer {
@@ -666,8 +716,11 @@ impl SpeechSynthesizer {
         Self {
             tts_dir: None,
             voice_id: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
-            active_child: Mutex::new(None),
-            interrupt: Arc::new(AtomicBool::new(false)),
+            playback_lock: Mutex::new(()),
+            state: Mutex::new(ActivePlayback::default()),
+            generation: AtomicU64::new(0),
+            active_speakers: AtomicUsize::new(0),
+            last_interrupted: AtomicBool::new(false),
         }
     }
 
@@ -675,8 +728,11 @@ impl SpeechSynthesizer {
         Self {
             tts_dir: Some(tts_dir),
             voice_id: Mutex::new(DEFAULT_TTS_VOICE.to_string()),
-            active_child: Mutex::new(None),
-            interrupt: Arc::new(AtomicBool::new(false)),
+            playback_lock: Mutex::new(()),
+            state: Mutex::new(ActivePlayback::default()),
+            generation: AtomicU64::new(0),
+            active_speakers: AtomicUsize::new(0),
+            last_interrupted: AtomicBool::new(false),
         }
     }
 
@@ -690,17 +746,76 @@ impl SpeechSynthesizer {
     }
 
     pub fn was_interrupted(&self) -> bool {
-        self.interrupt.load(Ordering::SeqCst)
+        self.last_interrupted.load(Ordering::SeqCst)
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.active_speakers.load(Ordering::SeqCst) > 0
+    }
+
+    fn cancel_active_playback(&self) {
+        let mut child_to_kill = None;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(cancel) = guard.cancel.as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            child_to_kill = guard.child.take();
+        }
+        if let Some(mut child) = child_to_kill {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn stop(&self) {
-        self.interrupt.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active_child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.last_interrupted.store(true, Ordering::SeqCst);
+        self.cancel_active_playback();
+    }
+
+    pub(crate) fn acquire_playback_slot(&self) -> AppResult<Option<PlaybackSlot<'_>>> {
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cancel_active_playback();
+
+        let playback_guard = self
+            .playback_lock
+            .lock()
+            .map_err(|_| AppError::internal("TTS playback lock poisoned"))?;
+
+        let my_cancel = {
+            let mut state_guard = self
+                .state
+                .lock()
+                .map_err(|_| AppError::internal("TTS state lock poisoned"))?;
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return Ok(None);
             }
+            self.last_interrupted.store(false, Ordering::SeqCst);
+            let cancel = Arc::new(AtomicBool::new(false));
+            state_guard.cancel = Some(cancel.clone());
+            cancel
+        };
+
+        Ok(Some(PlaybackSlot {
+            synth: self,
+            cancel: my_cancel,
+            _lock: playback_guard,
+        }))
+    }
+
+    fn register_child(&self, mut child: Child, cancel: &Arc<AtomicBool>) -> AppResult<bool> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AppError::internal("TTS lock poisoned"))?;
+        if cancel.load(Ordering::SeqCst) {
+            drop(guard);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
         }
+        guard.child = Some(child);
+        Ok(true)
     }
 
     fn resolve_piper_paths(&self) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -733,6 +848,7 @@ impl SpeechSynthesizer {
         onnx: &Path,
         json: &Path,
         clean: &str,
+        cancel: &Arc<AtomicBool>,
     ) -> AppResult<()> {
         use std::io::Write;
 
@@ -790,12 +906,8 @@ impl SpeechSynthesizer {
             .take()
             .ok_or_else(|| AppError::io("Piper stdout unavailable"))?;
 
-        {
-            let mut guard = self
-                .active_child
-                .lock()
-                .map_err(|_| AppError::internal("TTS lock poisoned"))?;
-            *guard = Some(child);
+        if !self.register_child(child, cancel)? {
+            return Ok(());
         }
 
         let input_text = format!("{clean}\n");
@@ -804,35 +916,40 @@ impl SpeechSynthesizer {
             let _ = stdin.flush();
         });
 
-        let play_res = play_pcm_stream_via_cpal(stdout, src_rate, &self.interrupt);
+        let play_res = play_pcm_stream_via_cpal(stdout, src_rate, cancel);
 
-        if let Ok(mut guard) = self.active_child.lock() {
-            if let Some(mut c) = guard.take() {
-                if self.interrupt.load(Ordering::SeqCst) {
-                    let _ = c.kill();
-                }
-                let _ = c.wait();
+        let mut child_to_finish = None;
+        if let Ok(mut guard) = self.state.lock() {
+            child_to_finish = guard.child.take();
+        }
+        if let Some(mut c) = child_to_finish {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = c.kill();
             }
+            let _ = c.wait();
         }
 
         play_res
     }
 
-    /// Speaks `text` synchronously (blocks until finished or stopped via `stop()`).
+    /// Speaks `text` synchronously (blocks until finished, interrupted via `stop()`, or superseded).
     pub fn speak_blocking(&self, text: &str) -> AppResult<()> {
         let clean = sanitize_for_speech(text);
         if clean.is_empty() {
             return Ok(());
         }
 
-        self.stop();
-        self.interrupt.store(false, Ordering::SeqCst);
+        let _speaker_guard = SpeakerGuard::enter(&self.active_speakers);
+        let Some(slot) = self.acquire_playback_slot()? else {
+            return Ok(());
+        };
+        let cancel = slot.cancel.clone();
 
         if let Some((bin, onnx, json)) = self.resolve_piper_paths() {
-            match self.speak_with_piper_blocking(&bin, &onnx, &json, &clean) {
+            match self.speak_with_piper_blocking(&bin, &onnx, &json, &clean, &cancel) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    if self.interrupt.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) {
                         return Ok(());
                     }
                     tracing::warn!(error = %err.message, "Piper neural TTS failed; falling back to system male voice");
@@ -840,7 +957,7 @@ impl SpeechSynthesizer {
             }
         }
 
-        if self.interrupt.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
             return Ok(());
         }
 
@@ -869,23 +986,17 @@ if ($text.Trim().Length -gt 0) { $synth.Speak($text) }
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(clean.as_bytes());
             }
-            {
-                let mut guard = self
-                    .active_child
-                    .lock()
-                    .map_err(|_| AppError::internal("TTS lock poisoned"))?;
-                *guard = Some(child);
+            if !self.register_child(child, &cancel)? {
+                return Ok(());
             }
         }
 
         #[cfg(target_os = "linux")]
         {
             let child = spawn_linux_tts(&clean)?;
-            let mut guard = self
-                .active_child
-                .lock()
-                .map_err(|_| AppError::internal("TTS lock poisoned"))?;
-            *guard = Some(child);
+            if !self.register_child(child, &cancel)? {
+                return Ok(());
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -905,25 +1016,27 @@ if ($text.Trim().Length -gt 0) { $synth.Speak($text) }
                         .spawn()
                 })
                 .map_err(|e| AppError::io(format!("Failed to start macOS TTS: {e}")))?;
-            let mut guard = self
-                .active_child
-                .lock()
-                .map_err(|_| AppError::internal("TTS lock poisoned"))?;
-            *guard = Some(child);
+            if !self.register_child(child, &cancel)? {
+                return Ok(());
+            }
         }
 
-        // Poll wait so `stop()` can interrupt cleanly without holding the mutex across wait()
+        // Poll wait so `stop()` or superseding speech can interrupt cleanly without holding the mutex across wait()
         loop {
+            if cancel.load(Ordering::SeqCst) {
+                self.cancel_active_playback();
+                break;
+            }
             let done = {
                 let mut guard = self
-                    .active_child
+                    .state
                     .lock()
                     .map_err(|_| AppError::internal("TTS lock poisoned"))?;
-                match guard.as_mut() {
+                match guard.child.as_mut() {
                     None => true,
                     Some(child) => match child.try_wait() {
                         Ok(Some(_)) | Err(_) => {
-                            *guard = None;
+                            guard.child = None;
                             true
                         }
                         Ok(None) => false,
@@ -1362,5 +1475,116 @@ mod tests {
 
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_slots_serialize_and_supersede_older_utterances() {
+        let synth = Arc::new(SpeechSynthesizer::new());
+        let active_count = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        // Utterance 1 acquires slot inside t1 and holds it until utterance 2 cancels it.
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel::<()>();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel::<()>();
+
+        let s1 = synth.clone();
+        let ac1 = active_count.clone();
+        let mc1 = max_concurrent.clone();
+        let t1 = std::thread::spawn(move || {
+            let slot1 = s1
+                .acquire_playback_slot()
+                .expect("slot1 ok")
+                .expect("slot1 active");
+            let cancel1 = slot1.cancel.clone();
+            let cur = ac1.fetch_add(1, Ordering::SeqCst) + 1;
+            mc1.fetch_max(cur, Ordering::SeqCst);
+            let _ = entered1_tx.send(());
+            while !cancel1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = release1_rx.recv();
+            ac1.fetch_sub(1, Ordering::SeqCst);
+            drop(slot1);
+        });
+
+        entered1_rx.recv().expect("t1 entered");
+
+        // Utterance 2 requests a slot: it must immediately flip cancel1=true while waiting on playback_lock.
+        let s2 = synth.clone();
+        let ac2 = active_count.clone();
+        let mc2 = max_concurrent.clone();
+        let (waiting2_tx, waiting2_rx) = std::sync::mpsc::channel::<()>();
+        let (slot2_res_tx, slot2_res_rx) = std::sync::mpsc::channel::<bool>();
+        let t2 = std::thread::spawn(move || {
+            let _ = waiting2_tx.send(());
+            let slot2 = s2.acquire_playback_slot().expect("slot2 ok");
+            if let Some(slot) = slot2 {
+                let cur = ac2.fetch_add(1, Ordering::SeqCst) + 1;
+                mc2.fetch_max(cur, Ordering::SeqCst);
+                ac2.fetch_sub(1, Ordering::SeqCst);
+                drop(slot);
+                let _ = slot2_res_tx.send(true);
+            } else {
+                let _ = slot2_res_tx.send(false);
+            }
+        });
+
+        waiting2_rx.recv().expect("t2 waiting");
+        // Wait briefly for t2 to bump generation and trigger cancel1, then launch t3 while slot1 is still held.
+        for _ in 0..50 {
+            if synth.generation.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let s3 = synth.clone();
+        let (slot3_res_tx, slot3_res_rx) = std::sync::mpsc::channel::<bool>();
+        let t3 = std::thread::spawn(move || {
+            let slot3 = s3.acquire_playback_slot().expect("slot3 ok");
+            let acquired = slot3.is_some();
+            drop(slot3);
+            let _ = slot3_res_tx.send(acquired);
+        });
+
+        for _ in 0..50 {
+            if synth.generation.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now allow slot1 to finish and unlock playback_lock.
+        let _ = release1_tx.send(());
+        t1.join().expect("t1 join");
+        t2.join().expect("t2 join");
+        t3.join().expect("t3 join");
+
+        let s2_acquired = slot2_res_rx.recv().expect("t2 res");
+        let s3_acquired = slot3_res_rx.recv().expect("t3 res");
+
+        // Utterance 2 must have been superseded by Utterance 3; never more than 1 concurrent slot.
+        assert!(!s2_acquired, "older queued utterance 2 should be superseded");
+        assert!(s3_acquired, "latest utterance 3 must acquire playback");
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stop_cancels_active_slot_and_sets_interrupted() {
+        let synth = SpeechSynthesizer::new();
+        let slot = synth
+            .acquire_playback_slot()
+            .expect("acquire")
+            .expect("active slot");
+        let cancel = slot.cancel.clone();
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(!synth.was_interrupted());
+
+        let gen_before = synth.generation.load(Ordering::SeqCst);
+        synth.stop();
+
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(synth.was_interrupted());
+        assert_eq!(synth.generation.load(Ordering::SeqCst), gen_before + 1);
     }
 }

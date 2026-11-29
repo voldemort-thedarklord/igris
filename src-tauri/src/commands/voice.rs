@@ -258,9 +258,11 @@ pub async fn speak_text(state: State<'_, AppState>, text: String) -> Result<(), 
     let res = tokio::task::spawn_blocking(move || tts.speak_blocking(&text))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?;
-    if !state.tts.was_interrupted() {
+    if !state.tts.was_interrupted() && !state.tts.is_speaking() {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        state.voice_ctrl.set_speaking(false);
+        if !state.tts.was_interrupted() && !state.tts.is_speaking() {
+            state.voice_ctrl.set_speaking(false);
+        }
     }
     res
 }

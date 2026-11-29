@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, Plus, RefreshCw, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
-import { events } from "../../lib/events";
+import { events, subscribeEvent } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { useAppStore } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
@@ -42,10 +42,6 @@ export function ChatView({
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
-  const autoSpeakRef = useRef(false);
-  autoSpeakRef.current = autoSpeak;
-  const voiceTurnActiveRef = useRef(false);
-  const streamingBufRef = useRef("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadConversations = async (selectFirst = false) => {
@@ -107,12 +103,10 @@ export function ChatView({
 
   useEffect(() => {
     if (!pendingVoiceCommand) return;
-    voiceTurnActiveRef.current = true;
     setActiveId(pendingVoiceCommand.conversation_id);
     activeIdRef.current = pendingVoiceCommand.conversation_id;
     setStreaming(true);
     setStreamingText("");
-    streamingBufRef.current = "";
     setLiveSteps([]);
     setPendingApproval(null);
     void loadConversations(false);
@@ -121,100 +115,81 @@ export function ChatView({
   }, [pendingVoiceCommand, setPendingVoiceCommand]);
 
   useEffect(() => {
-    let unlistenChat: (() => void) | undefined;
+    return subscribeEvent(events.onChatEvent, (ev) => {
+      if (ev.conversation_id !== activeIdRef.current) return;
 
-    void events
-      .onChatEvent((ev) => {
-        if (ev.conversation_id !== activeIdRef.current) return;
-
-        switch (ev.kind) {
-          case "token":
-            if (ev.delta) {
-              streamingBufRef.current += ev.delta;
-              setStreamingText((prev) => prev + ev.delta);
-            }
-            break;
-          case "reset_content":
-            streamingBufRef.current = "";
-            setStreamingText("");
-            break;
-          case "tool_start":
-            setLiveSteps((prev) => [
-              ...prev,
-              {
-                id: `${Date.now()}-${prev.length}`,
-                toolName: ev.tool_name ?? "tool",
-                args: ev.args,
-                status: "running",
-              },
-            ]);
-            break;
-          case "approval_required":
-            if (ev.approval_id && ev.tool_name && ev.risk) {
-              setPendingApproval({
-                approvalId: ev.approval_id,
-                toolName: ev.tool_name,
-                args: ev.args,
-                risk: ev.risk,
-                summary: ev.summary ?? ev.tool_name,
-              });
-              setLiveSteps((prev) =>
-                prev.map((s, idx) =>
-                  idx === prev.length - 1 ? { ...s, status: "approval" } : s
-                )
-              );
-            }
-            break;
-          case "tool_result":
-            setPendingApproval(null);
+      switch (ev.kind) {
+        case "token":
+          if (ev.delta) {
+            setStreamingText((prev) => prev + ev.delta);
+          }
+          break;
+        case "reset_content":
+          setStreamingText("");
+          break;
+        case "tool_start":
+          setLiveSteps((prev) => [
+            ...prev,
+            {
+              id: `${Date.now()}-${prev.length}`,
+              toolName: ev.tool_name ?? "tool",
+              args: ev.args,
+              status: "running",
+            },
+          ]);
+          break;
+        case "approval_required":
+          if (ev.approval_id && ev.tool_name && ev.risk) {
+            setPendingApproval({
+              approvalId: ev.approval_id,
+              toolName: ev.tool_name,
+              args: ev.args,
+              risk: ev.risk,
+              summary: ev.summary ?? ev.tool_name,
+            });
             setLiveSteps((prev) =>
               prev.map((s, idx) =>
-                idx === prev.length - 1
-                  ? {
-                      ...s,
-                      result: ev.result ?? "",
-                      status:
-                        ev.result === "User denied this action." ? "denied" : "done",
-                    }
-                  : s
+                idx === prev.length - 1 ? { ...s, status: "approval" } : s
               )
             );
-            break;
-          case "message_done":
-            setStreamingText("");
-            break;
-          case "error":
-            voiceTurnActiveRef.current = false;
-            setError(ev.error ?? "Agent error");
-            setStreaming(false);
-            setPendingApproval(null);
-            break;
-          case "done": {
-            setStreaming(false);
-            setStreamingText("");
-            setLiveSteps([]);
-            setPendingApproval(null);
-            const wasVoiceTurn = voiceTurnActiveRef.current;
-            voiceTurnActiveRef.current = false;
-            const finalText = streamingBufRef.current;
-            streamingBufRef.current = "";
-            if (activeIdRef.current) {
-              void loadMessages(activeIdRef.current);
-              void loadConversations(false);
-            }
-            if (autoSpeakRef.current && !wasVoiceTurn && finalText.trim()) {
-              void api.speakText(finalText).catch(() => {});
-            }
-            break;
           }
+          break;
+        case "tool_result":
+          setPendingApproval(null);
+          setLiveSteps((prev) =>
+            prev.map((s, idx) =>
+              idx === prev.length - 1
+                ? {
+                    ...s,
+                    result: ev.result ?? "",
+                    status:
+                      ev.result === "User denied this action." ? "denied" : "done",
+                  }
+                : s
+            )
+          );
+          break;
+        case "message_done":
+          setStreamingText("");
+          break;
+        case "error":
+          setError(ev.error ?? "Agent error");
+          setStreaming(false);
+          setPendingApproval(null);
+          break;
+        case "done": {
+          setStreaming(false);
+          setStreamingText("");
+          setLiveSteps([]);
+          setPendingApproval(null);
+          if (activeIdRef.current) {
+            void loadMessages(activeIdRef.current);
+            void loadConversations(false);
+          }
+          break;
         }
-      })
-      .then((fn) => {
-        unlistenChat = fn;
-      });
-    return () => {
-      unlistenChat?.();
-    };
+      }
+    });
   }, []);
 
   const handleNewChat = async () => {
@@ -254,10 +229,8 @@ export function ChatView({
     }
 
     setInput("");
-    voiceTurnActiveRef.current = false;
     setStreaming(true);
     setStreamingText("");
-    streamingBufRef.current = "";
     setLiveSteps([]);
     setPendingApproval(null);
 
@@ -276,7 +249,7 @@ export function ChatView({
     ]);
 
     try {
-      await api.sendChatMessage(convId, text);
+      await api.sendChatMessage(convId, text, autoSpeak);
     } catch (err) {
       setError(normalizeError(err).message);
       setStreaming(false);
@@ -406,6 +379,10 @@ export function ChatView({
                 const next = !autoSpeak;
                 setAutoSpeak(next);
                 if (!next) void api.stopSpeaking();
+                void api
+                  .getVoiceConfig()
+                  .then((cfg) => api.setVoiceConfig({ ...cfg, tts_enabled: next }))
+                  .catch(() => {});
               }}
               title="Toggle auto-speak replies"
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] ${

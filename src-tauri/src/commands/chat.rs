@@ -94,6 +94,7 @@ pub async fn launch_agent_turn(
     conversation_id: String,
     content: String,
     voice_mode: bool,
+    auto_speak: Option<bool>,
 ) -> Result<(), AppError> {
     let state = app.state::<AppState>();
     let db = state.require_db()?;
@@ -134,7 +135,7 @@ pub async fn launch_agent_turn(
 
     let cancels_map = state.chat_cancels.clone();
     let conv_id_spawn = conversation_id.clone();
-    let speak_reply = voice_mode && voice_cfg.tts_enabled;
+    let speak_reply = auto_speak.unwrap_or(voice_mode && voice_cfg.tts_enabled);
 
     tokio::spawn(async move {
         let app_emit = app.clone();
@@ -160,11 +161,9 @@ pub async fn launch_agent_turn(
                             g.push_str(d);
                         }
                     }
-                } else if ev.kind == "reset_content" || ev.kind == "message_done" {
-                    if ev.kind == "reset_content" {
-                        if let Ok(mut g) = reply_buf_c.lock() {
-                            g.clear();
-                        }
+                } else if ev.kind == "reset_content" || ev.kind == "tool_start" {
+                    if let Ok(mut g) = reply_buf_c.lock() {
+                        g.clear();
                     }
                 } else if ev.kind == "approval_required" && voice_mode {
                     crate::tray::show_main_window(&app_for_approval);
@@ -178,9 +177,11 @@ pub async fn launch_agent_turn(
                         })
                         .await;
                         let st_done = app_s.state::<AppState>();
-                        if !st_done.tts.was_interrupted() {
+                        if !st_done.tts.was_interrupted() && !st_done.tts.is_speaking() {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            st_done.voice_ctrl.set_speaking(false);
+                            if !st_done.tts.was_interrupted() && !st_done.tts.is_speaking() {
+                                st_done.voice_ctrl.set_speaking(false);
+                            }
                         }
                     });
                 }
@@ -215,9 +216,11 @@ pub async fn launch_agent_turn(
                 let tts = st.tts.clone();
                 let _ = tokio::task::spawn_blocking(move || tts.speak_blocking(&spoken)).await;
                 let st_done = app.state::<AppState>();
-                if !st_done.tts.was_interrupted() {
+                if !st_done.tts.was_interrupted() && !st_done.tts.is_speaking() {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    st_done.voice_ctrl.set_speaking(false);
+                    if !st_done.tts.was_interrupted() && !st_done.tts.is_speaking() {
+                        st_done.voice_ctrl.set_speaking(false);
+                    }
                 }
             }
         }
@@ -234,13 +237,14 @@ pub async fn send_chat_message(
     state: State<'_, AppState>,
     conversation_id: String,
     content: String,
+    auto_speak: Option<bool>,
 ) -> Result<(), AppError> {
     let trimmed = content.trim().to_string();
     if trimmed.is_empty() {
         return Err(AppError::validation("Message cannot be empty."));
     }
     *state.active_voice_conversation_id.lock().await = Some(conversation_id.clone());
-    launch_agent_turn(app, conversation_id, trimmed, false).await
+    launch_agent_turn(app, conversation_id, trimmed, false, auto_speak).await
 }
 
 #[tauri::command]

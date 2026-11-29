@@ -9,7 +9,7 @@ import { MailView } from "./features/mail/MailView";
 import { ProjectsView } from "./features/projects/ProjectsView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { api, normalizeError } from "./lib/api";
-import { events } from "./lib/events";
+import { events, subscribeEvent } from "./lib/events";
 import { useAppStore, type NavSection } from "./lib/store";
 import type { AppInfo } from "./bindings/AppInfo";
 import type { VoiceState } from "./bindings/VoiceState";
@@ -88,57 +88,42 @@ export function App() {
       .then((cfg) => setWakeWord(cfg.wake_word))
       .catch(() => {});
 
-    let unlistenVoice: (() => void) | undefined;
-    let unlistenVoiceCmd: (() => void) | undefined;
-    let unlistenTts: (() => void) | undefined;
-    void events
-      .onVoiceEvent((ev) => {
-        setVoiceState(ev.state);
-        if (ev.transcript) setVoiceTranscript(ev.transcript);
-        if (ev.message !== undefined) setVoiceMessage(ev.message);
-        if (
-          ev.kind === "wake_word_detected" ||
-          ev.kind === "barge_in_stop" ||
-          ev.kind === "command_transcribed"
-        ) {
-          setActiveSection("chat");
-        }
-      })
-      .then((fn) => {
-        unlistenVoice = fn;
-      });
-    void events
-      .onTtsProgress((ev) => {
-        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
-          setTtsInstallLabel(null);
-        } else if (ev.total_bytes && ev.total_bytes > 0) {
-          const pct = Math.min(99, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));
-          setTtsInstallLabel(`Installing natural male voice... ${pct}%`);
-        } else {
-          setTtsInstallLabel(`Installing natural male voice... (${ev.status})`);
-        }
-      })
-      .then((fn) => {
-        unlistenTts = fn;
-      });
-    void events
-      .onVoiceCommand((ev) => {
+    const unlistenVoice = subscribeEvent(events.onVoiceEvent, (ev) => {
+      setVoiceState(ev.state);
+      if (ev.transcript) setVoiceTranscript(ev.transcript);
+      if (ev.message !== undefined) setVoiceMessage(ev.message);
+      if (
+        ev.kind === "wake_word_detected" ||
+        ev.kind === "barge_in_stop" ||
+        ev.kind === "command_transcribed"
+      ) {
         setActiveSection("chat");
-        setPendingVoiceCommand({
-          conversation_id: ev.conversation_id,
-          transcript: ev.transcript,
-          seq: Date.now(),
-        });
-      })
-      .then((fn) => {
-        unlistenVoiceCmd = fn;
+      }
+    });
+    const unlistenTts = subscribeEvent(events.onTtsProgress, (ev) => {
+      if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
+        setTtsInstallLabel(null);
+      } else if (ev.total_bytes && ev.total_bytes > 0) {
+        const pct = Math.min(99, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));
+        setTtsInstallLabel(`Installing natural male voice... ${pct}%`);
+      } else {
+        setTtsInstallLabel(`Installing natural male voice... (${ev.status})`);
+      }
+    });
+    const unlistenVoiceCmd = subscribeEvent(events.onVoiceCommand, (ev) => {
+      setActiveSection("chat");
+      setPendingVoiceCommand({
+        conversation_id: ev.conversation_id,
+        transcript: ev.transcript,
+        seq: Date.now(),
       });
+    });
 
     return () => {
       clearInterval(timer);
-      unlistenVoice?.();
-      unlistenVoiceCmd?.();
-      unlistenTts?.();
+      unlistenVoice();
+      unlistenVoiceCmd();
+      unlistenTts();
     };
   }, [appInfo?.setup_complete, setActiveSection, setPendingVoiceCommand]);
 

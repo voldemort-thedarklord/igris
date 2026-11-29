@@ -80,8 +80,12 @@ export const api = {
   deleteConversation: (conversationId: string) =>
     invoke<void>("delete_conversation", { conversationId }),
   getMessages: (conversationId: string) => invoke<ChatMessage[]>("get_messages", { conversationId }),
-  sendChatMessage: (conversationId: string, content: string) =>
-    invoke<void>("send_chat_message", { conversationId, content }),
+  sendChatMessage: (conversationId: string, content: string, autoSpeak?: boolean) =>
+    invoke<void>("send_chat_message", {
+      conversationId,
+      content,
+      autoSpeak: autoSpeak ?? null,
+    }),
   cancelChat: (conversationId: string) => invoke<void>("cancel_chat", { conversationId }),
   resolveApproval: (
     approvalId: string,
