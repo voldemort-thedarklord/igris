@@ -809,9 +809,17 @@ pub fn resolve_recipient_or_contact(db: &Database, raw: &str) -> AppResult<Resol
         return Err(AppError::validation("Recipient cannot be empty."));
     }
     if trimmed.contains('@') {
+        let lower = trimmed.to_lowercase();
+        let display_name = list_mail_contacts(db, None)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|c| c.email.trim().to_lowercase() == lower)
+                    .map(|c| c.name)
+            });
         return Ok(ResolvedRecipient {
             email: trimmed.to_string(),
-            display_name: None,
+            display_name,
         });
     }
 

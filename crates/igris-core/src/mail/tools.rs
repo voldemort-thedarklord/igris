@@ -18,10 +18,10 @@ pub fn register_mail_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(SearchMailTool));
     registry.register(Arc::new(ReadMailTool));
     registry.register(Arc::new(SummarizeThreadTool));
-    registry.register(Arc::new(DraftReplyTool));
     registry.register(Arc::new(ListContactsTool));
     registry.register(Arc::new(SaveContactTool));
     registry.register(Arc::new(SendMailTool));
+    registry.register(Arc::new(DraftReplyTool));
 }
 
 struct SearchMailTool;
@@ -186,14 +186,14 @@ impl AgentTool for DraftReplyTool {
         "draft_reply"
     }
     fn description(&self) -> &'static str {
-        "Save a local reply draft for an email message without sending it."
+        "Save a local reply draft to an EXISTING received email by its message id. Do NOT use this to send a new email—use send_mail instead."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "required": ["id", "body"],
             "properties": {
-                "id": { "type": "string" },
+                "id": { "type": "string", "description": "Existing received message id from search_mail/read_mail" },
                 "body": { "type": "string" }
             }
         })
@@ -204,6 +204,30 @@ impl AgentTool for DraftReplyTool {
     fn summarize(&self, args: &Value) -> String {
         let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
         format!("Save reply draft for message {id}")
+    }
+    async fn prepare_args(&self, ctx: &ToolContext, args: Value) -> AppResult<Value> {
+        let id = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::validation(
+                    "draft_reply requires an existing email message 'id'. To compose and send a new email, call send_mail(to, subject, body) instead.",
+                )
+            })?
+            .to_string();
+        let db = ctx.db.clone();
+        let id_c = id.clone();
+        let exists = tokio::task::spawn_blocking(move || read_mail_detail(&db, &id_c).is_ok())
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?;
+        if !exists {
+            return Err(AppError::validation(format!(
+                "No cached email with id '{id}'. To send a new email, call send_mail(to, subject, body) instead."
+            )));
+        }
+        Ok(args)
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
         let id = args
@@ -339,7 +363,7 @@ impl AgentTool for SendMailTool {
         "send_mail"
     }
     fn description(&self) -> &'static str {
-        "Send an email via the user's configured SMTP account. Accepts either an email address or a saved contact name in 'to'. Always requires user approval."
+        "Compose and send a new email via SMTP. Use this whenever the user asks to email or send an email to someone. Pass the recipient's saved email address or contact name in 'to', along with 'subject' and 'body'. Always requires user approval."
     }
     fn parameters_schema(&self) -> Value {
         json!({

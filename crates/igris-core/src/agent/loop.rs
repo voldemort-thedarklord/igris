@@ -16,6 +16,7 @@ use crate::chat_store::{
     update_conversation_title, StoredToolCall,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::mail::store::list_mail_contacts;
 use crate::memory::search_relevant_memories;
 use crate::ollama::client::{AssistantTurn, OllamaClient};
 use crate::ollama::types::{
@@ -131,7 +132,7 @@ where
     let conv_id = conversation_id.to_string();
     let user_msg_owned = user_text.to_string();
 
-    let (memories, history, auto_approve_low) = tokio::task::spawn_blocking(move || {
+    let (memories, contacts, history, auto_approve_low) = tokio::task::spawn_blocking(move || {
         let convs = list_conversations(&db)?;
         if let Some(conv) = convs.into_iter().find(|c| c.id == conv_id) {
             if conv.title == "New Chat" {
@@ -142,14 +143,15 @@ where
 
         append_message(&db, &conv_id, "user", &user_msg_owned, None, None)?;
         let memories = search_relevant_memories(&db, &user_msg_owned, 5)?;
+        let contacts = list_mail_contacts(&db, None).unwrap_or_default();
         let history = list_messages(&db, &conv_id)?;
         let auto_approve_low = get_setting_bool(&db, "auto_approve_low_risk", false)?;
-        Ok::<_, AppError>((memories, history, auto_approve_low))
+        Ok::<_, AppError>((memories, contacts, history, auto_approve_low))
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
 
-    let system_prompt = build_system_prompt(Local::now(), &memories, voice_mode);
+    let system_prompt = build_system_prompt(Local::now(), &memories, &contacts, voice_mode);
     let mut ollama_messages = Vec::with_capacity(HISTORY_LIMIT + 2);
     ollama_messages.push(OllamaChatMessage {
         role: "system".to_string(),
@@ -760,6 +762,63 @@ mod tests {
         assert!(
             tool_names.iter().any(|n| n == "get_datetime"),
             "expected {model_name} to invoke get_datetime, got: {tool_names:?}"
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Ollama with qwen2.5:3b or IGRIS_LIVE_MODEL"]
+    async fn live_agent_uses_saved_contact_for_send_mail() {
+        use crate::mail::store::{save_mail_contact, MailContactInput};
+        use crate::mail::tools::register_mail_tools;
+
+        let (db, ctx, path) = setup_ctx();
+        save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "sandeep".into(),
+                email: "tusharvinakoti03@gmail.com".into(),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        let conv = create_conversation(&db, None).unwrap();
+        let mut reg = ToolRegistry::new();
+        register_core_tools(&mut reg);
+        register_mail_tools(&mut reg);
+
+        let model_name =
+            std::env::var("IGRIS_LIVE_MODEL").unwrap_or_else(|_| "qwen2.5:3b".to_string());
+        let client = OllamaClient::new(None);
+        // Deny right at the approval gate so no real SMTP attempt happens, while recording resolved args!
+        let gate = RecordingGate::new(ApprovalDecision::Deny);
+        let (_tx, rx) = watch::channel(false);
+
+        run_agent_turn(
+            &client,
+            &model_name,
+            &ctx,
+            &reg,
+            &gate,
+            &conv.id,
+            "Send an email to Sandeep asking what his plans are on December 25th.",
+            rx,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let captured = gate.calls.lock().unwrap();
+        println!("captured approvals: {captured:?}");
+        let send_call = captured
+            .iter()
+            .find(|req| req.tool_name == "send_mail")
+            .expect("expected model to request send_mail approval");
+        assert_eq!(
+            send_call.args.get("to").and_then(|v| v.as_str()),
+            Some("tusharvinakoti03@gmail.com")
         );
 
         let _ = std::fs::remove_file(path);
