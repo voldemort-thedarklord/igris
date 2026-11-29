@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "../../components/Modal";
+import { DarkSelect } from "../../components/DarkSelect";
 import { fromLocalDateTimeInput, toLocalDateTimeInput } from "./calendarUtils";
 import type { CalendarEvent } from "../../bindings/CalendarEvent";
 import type { EventInput } from "../../bindings/EventInput";
@@ -236,23 +237,20 @@ export function EventModal({
           <label className="mb-1 block text-muted" htmlFor="ev-repeat">
             Repeat
           </label>
-          <select
+          <DarkSelect
             id="ev-repeat"
+            ariaLabel="Repeat"
             value={REPEAT_PRESETS.some((p) => p.value === rrule) ? rrule : "__custom__"}
-            onChange={(e) => {
-              if (e.target.value !== "__custom__") setRrule(e.target.value);
+            onChange={(val) => {
+              if (val !== "__custom__") setRrule(val);
             }}
-            className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
-          >
-            {REPEAT_PRESETS.map((p) => (
-              <option key={p.value} value={p.value}>
-                {p.label}
-              </option>
-            ))}
-            {!REPEAT_PRESETS.some((p) => p.value === rrule) && (
-              <option value="__custom__">Custom ({rrule})</option>
-            )}
-          </select>
+            options={[
+              ...REPEAT_PRESETS.map((p) => ({ value: p.value, label: p.label })),
+              ...(!REPEAT_PRESETS.some((p) => p.value === rrule)
+                ? [{ value: "__custom__", label: `Custom (${rrule})` }]
+                : []),
+            ]}
+          />
         </div>
 
         <div>

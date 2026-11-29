@@ -17,6 +17,8 @@ import type { EventInput } from "../bindings/EventInput";
 import type { WindowsCalendarSyncStatus } from "../bindings/WindowsCalendarSyncStatus";
 import type { MailAccount } from "../bindings/MailAccount";
 import type { MailAccountInput } from "../bindings/MailAccountInput";
+import type { MailContact } from "../bindings/MailContact";
+import type { MailContactInput } from "../bindings/MailContactInput";
 import type { MailMessageSummary } from "../bindings/MailMessageSummary";
 import type { MailMessageDetail } from "../bindings/MailMessageDetail";
 import type { MailDraft } from "../bindings/MailDraft";
@@ -132,6 +134,12 @@ export const api = {
     inReplyTo?: string | null;
   }) => invoke<MailDraft>("save_mail_draft", args),
   deleteMailDraft: (id: string) => invoke<void>("delete_mail_draft", { id }),
+  listMailContacts: (query?: string) =>
+    invoke<MailContact[]>("list_mail_contacts", { query }),
+  saveMailContact: (input: MailContactInput) =>
+    invoke<MailContact>("save_mail_contact", { input }),
+  deleteMailContact: (contactId: string) =>
+    invoke<void>("delete_mail_contact", { contactId }),
 
   // Projects (M6)
   getWorkspaceDir: () => invoke<string>("get_workspace_dir"),

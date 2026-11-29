@@ -12,6 +12,7 @@ import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
+import { DarkSelect } from "../../components/DarkSelect";
 import type { OllamaStatus } from "../../bindings/OllamaStatus";
 import type { HardwareInfo } from "../../bindings/HardwareInfo";
 import type { ModelRecommendation } from "../../bindings/ModelRecommendation";
@@ -490,23 +491,22 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
               <label className="block text-xs text-muted" htmlFor="catalog-select">
                 Catalog model
               </label>
-              <select
+              <DarkSelect
                 id="catalog-select"
+                ariaLabel="Catalog model"
                 value={selectedModel}
-                onChange={(e) => {
-                  setSelectedModel(e.target.value);
+                onChange={(val) => {
+                  setSelectedModel(val);
                   setCustomTag("");
                 }}
-                className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2.5 text-xs text-text"
-              >
-                {catalog.map((m) => (
-                  <option key={m.tag} value={m.tag}>
-                    {m.label} ({m.tag}) — {formatBytes(m.approx_size_bytes)}
-                    {m.tag === rec.model.tag ? " ★ Recommended" : ""}
-                    {isAlreadyInstalled(m.tag) ? " ✓ Installed" : ""}
-                  </option>
-                ))}
-              </select>
+                options={catalog.map((m) => ({
+                  value: m.tag,
+                  label: `${m.label} (${m.tag})`,
+                  sublabel: `${formatBytes(m.approx_size_bytes)}${
+                    m.tag === rec.model.tag ? " · ★ Recommended" : ""
+                  }${isAlreadyInstalled(m.tag) ? " · ✓ Installed" : ""}`,
+                }))}
+              />
 
               <label className="block pt-1 text-xs text-muted" htmlFor="custom-model-input">
                 Or custom Ollama tag (optional)
@@ -528,39 +528,36 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
                   <label className="mb-1 block text-muted" htmlFor="setup-whisper-select">
                     Speech model (Whisper)
                   </label>
-                  <select
+                  <DarkSelect
                     id="setup-whisper-select"
+                    ariaLabel="Speech model (Whisper)"
                     value={selectedWhisper}
-                    onChange={(e) => setSelectedWhisper(e.target.value)}
-                    className="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-2 text-text"
-                  >
-                    {whisperModels.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.id}
-                        {w.id === recommendedWhisper ? " ★ Best" : ""}
-                        {w.installed ? " ✓" : ""}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setSelectedWhisper}
+                    options={whisperModels.map((w) => ({
+                      value: w.id,
+                      label: `${w.id}${w.id === recommendedWhisper ? " ★ Best" : ""}${
+                        w.installed ? " ✓" : ""
+                      }`,
+                      sublabel: formatBytes(w.approx_size_bytes),
+                    }))}
+                  />
                 </div>
 
                 <div>
                   <label className="mb-1 block text-muted" htmlFor="setup-voice-select">
                     Assistant voice
                   </label>
-                  <select
+                  <DarkSelect
                     id="setup-voice-select"
+                    ariaLabel="Assistant voice"
                     value={selectedTtsVoice}
-                    onChange={(e) => setSelectedTtsVoice(e.target.value)}
-                    className="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-2 text-text"
-                  >
-                    {ttsVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                        {v.installed ? " ✓" : ""}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setSelectedTtsVoice}
+                    options={ttsVoices.map((v) => ({
+                      value: v.id,
+                      label: `${v.label}${v.installed ? " ✓" : ""}`,
+                      sublabel: `${v.accent} · ${formatBytes(v.approx_size_bytes)}`,
+                    }))}
+                  />
                 </div>
               </div>
 

@@ -54,6 +54,11 @@ pub trait AgentTool: Send + Sync {
         format!("Run {} with {}", self.name(), args)
     }
 
+    /// Resolves or normalizes tool arguments before user approval (e.g. resolving contact names).
+    async fn prepare_args(&self, _ctx: &ToolContext, args: Value) -> AppResult<Value> {
+        Ok(args)
+    }
+
     async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput>;
 }
 

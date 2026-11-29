@@ -4,6 +4,7 @@ import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
+import { DarkSelect } from "../../components/DarkSelect";
 import type { AudioDeviceInfo } from "../../bindings/AudioDeviceInfo";
 import type { TtsVoiceInfo } from "../../bindings/TtsVoiceInfo";
 import type { VoiceConfig } from "../../bindings/VoiceConfig";
@@ -365,24 +366,23 @@ export function VoiceSettings() {
             <label className="mb-1 block text-muted" htmlFor="mic-select">
               Microphone input
             </label>
-            <select
+            <DarkSelect
               id="mic-select"
+              ariaLabel="Microphone input"
               value={config.input_device ?? ""}
-              onChange={(e) =>
+              onChange={(val) =>
                 void updateConfig({
-                  input_device: e.target.value ? e.target.value : null,
+                  input_device: val ? val : null,
                 })
               }
-              className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
-            >
-              <option value="">System default</option>
-              {devices.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                  {d.is_default ? " (Default)" : ""}
-                </option>
-              ))}
-            </select>
+              options={[
+                { value: "", label: "System default" },
+                ...devices.map((d) => ({
+                  value: d.name,
+                  label: `${d.name}${d.is_default ? " (Default)" : ""}`,
+                })),
+              ]}
+            />
           </div>
         </div>
 

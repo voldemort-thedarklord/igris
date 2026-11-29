@@ -104,6 +104,33 @@ pub struct SendMailInput {
     pub in_reply_to: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MailContact {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub notes: String,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MailContactInput {
+    pub name: String,
+    pub email: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRecipient {
+    pub email: String,
+    pub display_name: Option<String>,
+}
+
 pub fn mail_secret_user(account_id: &str) -> String {
     format!("mail:{account_id}")
 }
@@ -647,6 +674,218 @@ pub fn delete_mail_draft(db: &Database, id: &str) -> AppResult<()> {
     })
 }
 
+fn validate_contact_fields(name: &str, email: &str) -> AppResult<(String, String)> {
+    let clean_name = name.trim().to_string();
+    let clean_email = email.trim().to_string();
+    if clean_name.is_empty() {
+        return Err(AppError::validation("Contact name cannot be empty."));
+    }
+    let Some((local, domain)) = clean_email.split_once('@') else {
+        return Err(AppError::validation("Contact email must contain '@'."));
+    };
+    if local.trim().is_empty() || domain.trim().is_empty() || !domain.contains('.') {
+        return Err(AppError::validation(format!(
+            "Invalid email address: '{clean_email}'."
+        )));
+    }
+    Ok((clean_name, clean_email))
+}
+
+pub fn save_mail_contact(db: &Database, input: MailContactInput) -> AppResult<MailContact> {
+    let (name, email) = validate_contact_fields(&input.name, &input.email)?;
+    let notes = input.notes.unwrap_or_default().trim().to_string();
+    let now = Utc::now().timestamp();
+
+    db.with_conn(|conn| {
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM mail_contacts WHERE LOWER(email) = LOWER(?1)",
+                rusqlite::params![email],
+                |r| r.get(0),
+            )
+            .ok();
+
+        if let Some(id) = existing_id {
+            conn.execute(
+                "UPDATE mail_contacts SET name = ?1, email = ?2, notes = ?3, updated_at = ?4 WHERE id = ?5",
+                rusqlite::params![name, email, notes, now, id],
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, name, email, notes, created_at, updated_at FROM mail_contacts WHERE id = ?1",
+            )?;
+            let contact = stmt.query_row(rusqlite::params![id], |r| {
+                Ok(MailContact {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    notes: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            Ok(contact)
+        } else {
+            let contact = MailContact {
+                id: uuid::Uuid::new_v4().to_string(),
+                name,
+                email,
+                notes,
+                created_at: now,
+                updated_at: now,
+            };
+            conn.execute(
+                "INSERT INTO mail_contacts (id, name, email, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    contact.id,
+                    contact.name,
+                    contact.email,
+                    contact.notes,
+                    contact.created_at,
+                    contact.updated_at,
+                ],
+            )?;
+            Ok(contact)
+        }
+    })
+}
+
+pub fn list_mail_contacts(db: &Database, query: Option<&str>) -> AppResult<Vec<MailContact>> {
+    let q = query.map(str::trim).filter(|s| !s.is_empty());
+    db.with_conn(|conn| {
+        if let Some(needle) = q {
+            let pattern = format!("%{needle}%");
+            let mut stmt = conn.prepare(
+                "SELECT id, name, email, notes, created_at, updated_at
+                 FROM mail_contacts
+                 WHERE LOWER(name) LIKE LOWER(?1)
+                    OR LOWER(email) LIKE LOWER(?1)
+                    OR LOWER(notes) LIKE LOWER(?1)
+                 ORDER BY LOWER(name) ASC",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![pattern], |r| {
+                Ok(MailContact {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    notes: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, email, notes, created_at, updated_at
+                 FROM mail_contacts
+                 ORDER BY LOWER(name) ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(MailContact {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    notes: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        }
+    })
+}
+
+pub fn delete_mail_contact(db: &Database, id: &str) -> AppResult<()> {
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM mail_contacts WHERE id = ?1", rusqlite::params![id])?;
+        Ok(())
+    })
+}
+
+/// Resolves either a literal email address (`@`) or a saved contact name into a `ResolvedRecipient`.
+pub fn resolve_recipient_or_contact(db: &Database, raw: &str) -> AppResult<ResolvedRecipient> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("Recipient cannot be empty."));
+    }
+    if trimmed.contains('@') {
+        return Ok(ResolvedRecipient {
+            email: trimmed.to_string(),
+            display_name: None,
+        });
+    }
+
+    let contacts = list_mail_contacts(db, None)?;
+    let needle = trimmed.to_lowercase();
+
+    let exact: Vec<&MailContact> = contacts
+        .iter()
+        .filter(|c| c.name.trim().to_lowercase() == needle)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(ResolvedRecipient {
+            email: exact[0].email.clone(),
+            display_name: Some(exact[0].name.clone()),
+        });
+    }
+    if exact.len() > 1 {
+        let names = exact
+            .iter()
+            .map(|c| format!("{} <{}>", c.name, c.email))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AppError::validation(format!(
+            "Multiple contacts match '{trimmed}': {names}. Please specify which one."
+        )));
+    }
+
+    let prefix: Vec<&MailContact> = contacts
+        .iter()
+        .filter(|c| c.name.trim().to_lowercase().starts_with(&needle))
+        .collect();
+    if prefix.len() == 1 {
+        return Ok(ResolvedRecipient {
+            email: prefix[0].email.clone(),
+            display_name: Some(prefix[0].name.clone()),
+        });
+    }
+    if prefix.len() > 1 {
+        let names = prefix
+            .iter()
+            .map(|c| format!("{} <{}>", c.name, c.email))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AppError::validation(format!(
+            "Multiple contacts match '{trimmed}': {names}. Please specify which one."
+        )));
+    }
+
+    let sub: Vec<&MailContact> = contacts
+        .iter()
+        .filter(|c| c.name.trim().to_lowercase().contains(&needle))
+        .collect();
+    if sub.len() == 1 {
+        return Ok(ResolvedRecipient {
+            email: sub[0].email.clone(),
+            display_name: Some(sub[0].name.clone()),
+        });
+    }
+    if sub.len() > 1 {
+        let names = sub
+            .iter()
+            .map(|c| format!("{} <{}>", c.name, c.email))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AppError::validation(format!(
+            "Multiple contacts match '{trimmed}': {names}. Please specify which one."
+        )));
+    }
+
+    Err(AppError::validation(format!(
+        "No saved contact found matching '{trimmed}'. Save the contact in Mail -> Contacts or provide an email address."
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +939,92 @@ mod tests {
         assert!(parsed.from_addr.contains("alice@example.com"));
         assert!(parsed.body_text.contains("Hi Bob"));
         assert_eq!(parsed.message_id.as_deref(), Some("msg1@example.com"));
+    }
+
+    #[test]
+    fn mail_contacts_crud_and_resolution() {
+        let path = std::env::temp_dir().join(format!("igris_contacts_{}.db", uuid::Uuid::new_v4()));
+        let secrets = crate::secrets::InMemorySecretStore::new();
+        let db = Database::open(&path, &secrets).expect("open db");
+
+        let mom = save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "Mom".into(),
+                email: "mom@example.com".into(),
+                notes: Some("Family".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(mom.name, "Mom");
+        assert_eq!(mom.email, "mom@example.com");
+
+        // Case-insensitive email upsert updates name cleanly
+        let mom_updated = save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "Mom Home".into(),
+                email: "MOM@example.com".into(),
+                notes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(mom_updated.id, mom.id);
+        assert_eq!(mom_updated.name, "Mom Home");
+
+        save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "Alice Smith".into(),
+                email: "alice@company.com".into(),
+                notes: None,
+            },
+        )
+        .unwrap();
+        save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "Alice Jones".into(),
+                email: "ajones@company.com".into(),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(list_mail_contacts(&db, None).unwrap().len(), 3);
+        assert_eq!(list_mail_contacts(&db, Some("company.com")).unwrap().len(), 2);
+
+        // Literal email passes straight through
+        assert_eq!(
+            resolve_recipient_or_contact(&db, "direct@test.org").unwrap(),
+            ResolvedRecipient {
+                email: "direct@test.org".into(),
+                display_name: None,
+            }
+        );
+        // Case-insensitive prefix resolves Mom
+        assert_eq!(
+            resolve_recipient_or_contact(&db, "mom").unwrap(),
+            ResolvedRecipient {
+                email: "MOM@example.com".into(),
+                display_name: Some("Mom Home".into()),
+            }
+        );
+        // Ambiguous prefix returns descriptive validation error
+        let ambig = resolve_recipient_or_contact(&db, "Alice").unwrap_err();
+        assert!(ambig.message.contains("Multiple contacts match"));
+        // Exact full name disambiguates
+        assert_eq!(
+            resolve_recipient_or_contact(&db, "alice jones").unwrap().email,
+            "ajones@company.com"
+        );
+        // Missing contact gives clear guidance
+        let missing = resolve_recipient_or_contact(&db, "Nobody").unwrap_err();
+        assert!(missing.message.contains("No saved contact found"));
+
+        delete_mail_contact(&db, &mom.id).unwrap();
+        assert_eq!(list_mail_contacts(&db, None).unwrap().len(), 2);
+
+        let _ = std::fs::remove_file(path);
     }
 }

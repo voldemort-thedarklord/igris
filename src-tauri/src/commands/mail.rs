@@ -2,11 +2,14 @@ use igris_core::error::AppError;
 use igris_core::mail::imap_client::{sync_inbox_blocking, test_imap_connection};
 use igris_core::mail::smtp::{send_smtp_message, test_smtp_connection};
 use igris_core::mail::store::{
-    delete_mail_account as core_delete_account, delete_mail_draft as core_delete_draft,
-    get_mail_account, list_mail_accounts as core_list_accounts, list_mail_drafts as core_list_drafts,
-    list_mail_messages as core_list_messages, mail_secret_user, read_mail_detail,
-    save_mail_account as core_save_account, save_mail_draft as core_save_draft, MailAccount,
-    MailAccountInput, MailDraft, MailMessageDetail, MailMessageSummary, SendMailInput,
+    delete_mail_account as core_delete_account, delete_mail_contact as core_delete_contact,
+    delete_mail_draft as core_delete_draft, get_mail_account,
+    list_mail_accounts as core_list_accounts, list_mail_contacts as core_list_contacts,
+    list_mail_drafts as core_list_drafts, list_mail_messages as core_list_messages,
+    mail_secret_user, read_mail_detail, resolve_recipient_or_contact,
+    save_mail_account as core_save_account, save_mail_contact as core_save_contact,
+    save_mail_draft as core_save_draft, MailAccount, MailAccountInput, MailContact,
+    MailContactInput, MailDraft, MailMessageDetail, MailMessageSummary, SendMailInput,
 };
 use igris_core::secrets::KEYRING_SERVICE;
 use tauri::State;
@@ -111,13 +114,32 @@ pub async fn read_mail_message(
 #[tauri::command]
 pub async fn send_mail_message(
     state: State<'_, AppState>,
-    input: SendMailInput,
+    mut input: SendMailInput,
 ) -> Result<(), AppError> {
     let db = state.require_db()?;
     let acc_id = input.account_id.clone();
-    let account = tokio::task::spawn_blocking(move || get_mail_account(&db, &acc_id))
-        .await
-        .map_err(|e| AppError::internal(e.to_string()))??;
+    let raw_to = input.to.clone();
+    let raw_cc = input
+        .cc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let (account, resolved_to, resolved_cc) = tokio::task::spawn_blocking(move || {
+        let to_res = resolve_recipient_or_contact(&db, &raw_to)?.email;
+        let cc_res = match raw_cc {
+            Some(c) => Some(resolve_recipient_or_contact(&db, &c)?.email),
+            None => None,
+        };
+        let acc = get_mail_account(&db, &acc_id)?;
+        Ok::<_, AppError>((acc, to_res, cc_res))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    input.to = resolved_to;
+    input.cc = resolved_cc;
+
     let password = state
         .secrets
         .get_secret(KEYRING_SERVICE, &mail_secret_user(&account.id))?
@@ -165,4 +187,45 @@ pub async fn delete_mail_draft(state: State<'_, AppState>, id: String) -> Result
     tokio::task::spawn_blocking(move || core_delete_draft(&db, &id))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn list_mail_contacts(
+    state: State<'_, AppState>,
+    query: Option<String>,
+) -> Result<Vec<MailContact>, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || core_list_contacts(&db, query.as_deref()))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn save_mail_contact(
+    state: State<'_, AppState>,
+    input: MailContactInput,
+) -> Result<MailContact, AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || {
+        let saved = core_save_contact(&db, input)?;
+        let _ = db.checkpoint();
+        Ok::<_, AppError>(saved)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn delete_mail_contact(
+    state: State<'_, AppState>,
+    contact_id: String,
+) -> Result<(), AppError> {
+    let db = state.require_db()?;
+    tokio::task::spawn_blocking(move || {
+        core_delete_contact(&db, &contact_id)?;
+        let _ = db.checkpoint();
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
 }

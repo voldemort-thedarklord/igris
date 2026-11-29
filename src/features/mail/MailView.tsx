@@ -11,14 +11,29 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  UserPlus,
+  Users,
 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { Modal } from "../../components/Modal";
+import { DarkSelect } from "../../components/DarkSelect";
 import type { MailAccount } from "../../bindings/MailAccount";
 import type { MailAccountInput } from "../../bindings/MailAccountInput";
+import type { MailContact } from "../../bindings/MailContact";
 import type { MailMessageSummary } from "../../bindings/MailMessageSummary";
 import type { MailMessageDetail } from "../../bindings/MailMessageDetail";
 import type { MailDraft } from "../../bindings/MailDraft";
+
+function parseNameAndEmail(raw: string): { name: string; email: string } {
+  const angleMatch = raw.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+  if (angleMatch) {
+    const name = angleMatch[1].trim();
+    const email = angleMatch[2].trim();
+    return { name: name || email.split("@")[0] || "", email };
+  }
+  const clean = raw.trim();
+  return { name: clean.split("@")[0] || "", email: clean };
+}
 
 type ProviderPreset = "gmail" | "outlook" | "custom";
 
@@ -52,14 +67,22 @@ const PRESETS: Record<
 export function MailView() {
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"inbox" | "drafts">("inbox");
+  const [tab, setTab] = useState<"inbox" | "drafts" | "contacts">("inbox");
   const [messages, setMessages] = useState<MailMessageSummary[]>([]);
   const [drafts, setDrafts] = useState<MailDraft[]>([]);
+  const [contacts, setContacts] = useState<MailContact[]>([]);
   const [selectedMsg, setSelectedMsg] = useState<MailMessageDetail | null>(null);
   const [search, setSearch] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+
+  // Save contact modal
+  const [contactOpen, setContactOpen] = useState(false);
+  const [contactName, setContactName] = useState("");
+  const [contactEmail, setContactEmail] = useState("");
+  const [contactNotes, setContactNotes] = useState("");
+  const [savingContact, setSavingContact] = useState(false);
 
   // Add account modal
   const [addOpen, setAddOpen] = useState(false);
@@ -92,12 +115,14 @@ export function MailView() {
     setAccounts(accs);
     const activeAcc = selectedAccountId ?? accs[0]?.id ?? null;
     if (!selectedAccountId && activeAcc) setSelectedAccountId(activeAcc);
-    const [msgs, drs] = await Promise.all([
+    const [msgs, drs, cnts] = await Promise.all([
       api.listMailMessages(activeAcc ?? undefined, search || undefined, 100),
       api.listMailDrafts(),
+      api.listMailContacts(),
     ]);
     setMessages(msgs);
     setDrafts(drs);
+    setContacts(cnts);
   };
 
   useEffect(() => {
@@ -106,6 +131,11 @@ export function MailView() {
 
   const handleSearchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (tab === "contacts") {
+      const cnts = await api.listMailContacts(search || undefined);
+      setContacts(cnts);
+      return;
+    }
     const msgs = await api.listMailMessages(
       selectedAccountId ?? undefined,
       search || undefined,
@@ -225,6 +255,33 @@ export function MailView() {
     }
   };
 
+  const openContactModal = (prefillName = "", prefillEmail = "", prefillNotes = "") => {
+    setError(null);
+    setContactName(prefillName);
+    setContactEmail(prefillEmail);
+    setContactNotes(prefillNotes);
+    setContactOpen(true);
+  };
+
+  const handleSaveContact = async () => {
+    setSavingContact(true);
+    setError(null);
+    try {
+      const saved = await api.saveMailContact({
+        name: contactName,
+        email: contactEmail,
+        notes: contactNotes.trim() ? contactNotes.trim() : null,
+      });
+      setContactOpen(false);
+      setStatus(`Saved contact ${saved.name} <${saved.email}>.`);
+      await loadAll();
+    } catch (err) {
+      setError(normalizeError(err).message);
+    } finally {
+      setSavingContact(false);
+    }
+  };
+
   const handleSaveDraft = async () => {
     if (!selectedAccountId) return;
     await api.saveMailDraft({
@@ -318,6 +375,15 @@ export function MailView() {
           >
             <FileText className="h-3.5 w-3.5" /> Drafts ({drafts.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setTab("contacts")}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 ${
+              tab === "contacts" ? "bg-accent/15 text-accent" : "text-muted hover:text-text"
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" /> Contacts ({contacts.length})
+          </button>
         </div>
       </aside>
 
@@ -330,28 +396,41 @@ export function MailView() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search cached mail..."
+              placeholder={tab === "contacts" ? "Search contacts..." : "Search cached mail..."}
               className="w-full rounded-xl border border-border bg-surface-2 py-1.5 pr-2 pl-8 text-xs text-text"
             />
           </form>
-          <button
-            type="button"
-            disabled={!selectedAccountId || syncing}
-            onClick={() => void handleSync()}
-            title="Sync INBOX"
-            className="rounded-xl border border-border p-1.5 text-text hover:bg-surface-2 disabled:opacity-40"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-          </button>
-          <button
-            type="button"
-            disabled={!selectedAccountId}
-            onClick={() => openCompose()}
-            title="Compose"
-            className="rounded-xl bg-accent p-1.5 text-bg hover:opacity-90 disabled:opacity-40"
-          >
-            <PenSquare className="h-3.5 w-3.5" />
-          </button>
+          {tab === "contacts" ? (
+            <button
+              type="button"
+              onClick={() => openContactModal()}
+              title="Add contact"
+              className="inline-flex items-center gap-1 rounded-xl bg-accent px-2.5 py-1.5 text-xs font-medium text-bg hover:opacity-90"
+            >
+              <UserPlus className="h-3.5 w-3.5" /> Add
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={!selectedAccountId || syncing}
+                onClick={() => void handleSync()}
+                title="Sync INBOX"
+                className="rounded-xl border border-border p-1.5 text-text hover:bg-surface-2 disabled:opacity-40"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                disabled={!selectedAccountId}
+                onClick={() => openCompose()}
+                title="Compose"
+                className="rounded-xl bg-accent p-1.5 text-bg hover:opacity-90 disabled:opacity-40"
+              >
+                <PenSquare className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
         </div>
 
         {(error || status) && (
@@ -395,35 +474,99 @@ export function MailView() {
                 </button>
               ))
             )
-          ) : drafts.length === 0 ? (
-            <div className="p-6 text-center text-xs text-muted">No drafts saved.</div>
-          ) : (
-            drafts.map((d) => (
-              <div key={d.id} className="flex items-start justify-between gap-2 p-3.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setComposeTo(d.to_addrs);
-                    setComposeCc(d.cc);
-                    setComposeSubject(d.subject);
-                    setComposeBody(d.body);
-                    setComposeInReplyTo(d.in_reply_to);
-                    setComposeOpen(true);
-                  }}
-                  className="flex-1 text-left"
-                >
-                  <div className="font-medium text-text">{d.subject || "(no subject)"}</div>
-                  <div className="text-[11px] text-muted">To: {d.to_addrs}</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void api.deleteMailDraft(d.id).then(loadAll)}
-                  className="p-1 text-muted hover:text-red-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+          ) : tab === "drafts" ? (
+            drafts.length === 0 ? (
+              <div className="p-6 text-center text-xs text-muted">No drafts saved.</div>
+            ) : (
+              drafts.map((d) => (
+                <div key={d.id} className="flex items-start justify-between gap-2 p-3.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setComposeTo(d.to_addrs);
+                      setComposeCc(d.cc);
+                      setComposeSubject(d.subject);
+                      setComposeBody(d.body);
+                      setComposeInReplyTo(d.in_reply_to);
+                      setComposeOpen(true);
+                    }}
+                    className="flex-1 text-left"
+                  >
+                    <div className="font-medium text-text">{d.subject || "(no subject)"}</div>
+                    <div className="text-[11px] text-muted">To: {d.to_addrs}</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void api.deleteMailDraft(d.id).then(loadAll)}
+                    className="p-1 text-muted hover:text-red-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))
+            )
+          ) : contacts.length === 0 ? (
+            <div className="p-6 text-center text-xs text-muted space-y-2">
+              <div>No contacts saved yet.</div>
+              <div className="text-[11px]">
+                Save a name and email address so you can say &ldquo;send email to John&rdquo;.
               </div>
-            ))
+            </div>
+          ) : (
+            contacts
+              .filter((c) => {
+                const q = search.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  c.name.toLowerCase().includes(q) ||
+                  c.email.toLowerCase().includes(q) ||
+                  c.notes.toLowerCase().includes(q)
+                );
+              })
+              .map((c) => (
+                <div
+                  key={c.id}
+                  className="flex items-start justify-between gap-2 p-3.5 text-xs hover:bg-surface-2/50"
+                >
+                  <button
+                    type="button"
+                    onClick={() => openContactModal(c.name, c.email, c.notes)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="truncate font-medium text-text">{c.name}</div>
+                    <div className="truncate text-[11px] text-muted">{c.email}</div>
+                    {c.notes && (
+                      <div className="mt-0.5 truncate text-[10px] text-muted/80">{c.notes}</div>
+                    )}
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={!selectedAccountId}
+                      title={`Email ${c.name}`}
+                      onClick={() => {
+                        setComposeTo(c.email);
+                        setComposeCc("");
+                        setComposeSubject("");
+                        setComposeBody("");
+                        setComposeInReplyTo(null);
+                        setComposeOpen(true);
+                      }}
+                      className="rounded-lg p-1.5 text-muted hover:bg-surface-2 hover:text-accent disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete contact ${c.name}`}
+                      onClick={() => void api.deleteMailContact(c.id).then(loadAll)}
+                      className="rounded-lg p-1.5 text-muted hover:text-red-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
           )}
         </div>
       </div>
@@ -443,13 +586,25 @@ export function MailView() {
                   {format(new Date(selectedMsg.date_ts * 1000), "PPpp")}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => openCompose(selectedMsg)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-xs text-text hover:bg-surface-2"
-              >
-                <Reply className="h-3.5 w-3.5" /> Reply
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const parsed = parseNameAndEmail(selectedMsg.from_addr);
+                    openContactModal(parsed.name, parsed.email);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-xs text-text hover:bg-surface-2"
+                >
+                  <UserPlus className="h-3.5 w-3.5" /> Save contact
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCompose(selectedMsg)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-border px-3 py-1.5 text-xs text-text hover:bg-surface-2"
+                >
+                  <Reply className="h-3.5 w-3.5" /> Reply
+                </button>
+              </div>
             </header>
             <div className="flex-1 overflow-y-auto p-6">
               <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-text">
@@ -571,9 +726,22 @@ export function MailView() {
         maxWidthClass="max-w-xl"
       >
         <div className="space-y-3 text-xs">
+          {contacts.length > 0 && (
+            <DarkSelect
+              ariaLabel="Pick saved contact"
+              value={contacts.some((c) => c.email === composeTo) ? composeTo : ""}
+              placeholder="Pick from saved contacts..."
+              onChange={(val) => setComposeTo(val)}
+              options={contacts.map((c) => ({
+                value: c.email,
+                label: c.name,
+                sublabel: c.email,
+              }))}
+            />
+          )}
           <input
             type="text"
-            placeholder="To"
+            placeholder="To (email address or saved contact name)"
             value={composeTo}
             onChange={(e) => setComposeTo(e.target.value)}
             className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
@@ -614,6 +782,54 @@ export function MailView() {
               className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 font-medium text-bg hover:opacity-90 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" /> {sending ? "Sending..." : "Send"}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Save contact modal */}
+      <Modal
+        open={contactOpen}
+        onClose={() => setContactOpen(false)}
+        title="Save Contact"
+      >
+        <div className="space-y-3 text-xs">
+          <input
+            type="text"
+            placeholder="Name (e.g. Mom, John Smith)"
+            value={contactName}
+            onChange={(e) => setContactName(e.target.value)}
+            className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
+          />
+          <input
+            type="email"
+            placeholder="Email address"
+            value={contactEmail}
+            onChange={(e) => setContactEmail(e.target.value)}
+            className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
+          />
+          <input
+            type="text"
+            placeholder="Notes (optional)"
+            value={contactNotes}
+            onChange={(e) => setContactNotes(e.target.value)}
+            className="w-full rounded-xl border border-border bg-surface-2 px-3 py-2 text-text"
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setContactOpen(false)}
+              className="rounded-xl border border-border px-4 py-2 text-text hover:bg-surface-2"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={savingContact || !contactName.trim() || !contactEmail.trim()}
+              onClick={() => void handleSaveContact()}
+              className="rounded-xl bg-accent px-4 py-2 font-medium text-bg hover:opacity-90 disabled:opacity-40"
+            >
+              {savingContact ? "Saving..." : "Save contact"}
             </button>
           </div>
         </div>

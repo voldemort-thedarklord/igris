@@ -7,6 +7,7 @@ import { useAppStore } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { ToolStep, type ToolStepData } from "../../components/ToolStep";
 import { ApprovalCard, type PendingApproval } from "../../components/ApprovalCard";
+import { DarkSelect } from "../../components/DarkSelect";
 import type { Conversation } from "../../bindings/Conversation";
 import type { ChatMessage } from "../../bindings/ChatMessage";
 import type { InstalledModel } from "../../bindings/InstalledModel";
@@ -328,6 +329,16 @@ export function ChatView({
     }
   };
 
+  const matchedInstalled =
+    installedModels.find(
+      (m) => m.name === activeModel || (activeModel ? m.name === `${activeModel}:latest` : false)
+    )?.name ?? "";
+  const modelOptions = installedModels.map((m) => ({
+    value: m.name,
+    label: m.name,
+    sublabel: formatBytes(m.size),
+  }));
+
   const renderedMessages = messages.filter((m) => m.role !== "system");
 
   return (
@@ -410,31 +421,23 @@ export function ChatView({
               )}
               TTS {autoSpeak ? "On" : "Off"}
             </button>
-            <div className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] text-muted">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] text-muted">
               <span>Model:</span>
-              <select
-                aria-label="Select model"
-                disabled={streaming || switchingModel}
-                value={activeModel ?? ""}
-                onChange={(e) => void handleSelectModel(e.target.value)}
-                className="max-w-[190px] bg-transparent py-0.5 text-text outline-none disabled:opacity-50"
-              >
-                {!activeModel && <option value="">None selected</option>}
-                {activeModel &&
-                  !installedModels.some((m) => m.name === activeModel) && (
-                    <option value={activeModel} className="bg-surface text-text">
-                      {activeModel}
-                    </option>
-                  )}
-                {installedModels.map((m) => (
-                  <option key={m.name} value={m.name} className="bg-surface text-text">
-                    {m.name} ({formatBytes(m.size)})
-                  </option>
-                ))}
-              </select>
+              <DarkSelect
+                compact
+                align="right"
+                ariaLabel="Select model"
+                disabled={streaming || switchingModel || installedModels.length === 0}
+                value={matchedInstalled}
+                placeholder={installedModels.length === 0 ? "No downloaded models" : "Select model"}
+                options={modelOptions}
+                onOpen={() => void loadInstalledModels()}
+                onChange={(val) => void handleSelectModel(val)}
+                className="min-w-[140px] max-w-[200px]"
+              />
               <button
                 type="button"
-                title="Refresh installed models"
+                title="Refresh downloaded models"
                 onClick={() => void loadInstalledModels()}
                 className="rounded p-0.5 text-muted hover:text-text"
               >

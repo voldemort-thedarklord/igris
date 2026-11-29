@@ -5,6 +5,7 @@ import { events } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
 import { ProgressBar } from "../../components/ProgressBar";
 import { Modal } from "../../components/Modal";
+import { DarkSelect } from "../../components/DarkSelect";
 import type { InstalledModel } from "../../bindings/InstalledModel";
 import type { CatalogModel } from "../../bindings/CatalogModel";
 
@@ -166,22 +167,31 @@ export function ModelsSettings({ activeModel, onActiveChanged }: ModelsSettingsP
       </div>
 
       <div className="border-t border-border pt-4 space-y-3">
+        {catalog.length > 0 && (
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-muted shrink-0">Catalog:</span>
+            <DarkSelect
+              ariaLabel="Pick recommended Ollama model"
+              value={catalog.some((c) => c.tag === pullTag) ? pullTag : ""}
+              placeholder="Pick from catalog..."
+              onChange={(val) => setPullTag(val)}
+              options={catalog.map((c) => ({
+                value: c.tag,
+                label: c.label,
+                sublabel: `${c.tag} · ${formatBytes(c.approx_size_bytes)}`,
+              }))}
+              className="flex-1"
+            />
+          </div>
+        )}
         <div className="flex gap-2">
           <input
             type="text"
             value={pullTag}
             onChange={(e) => setPullTag(e.target.value)}
-            list="igris-model-catalog"
             placeholder="Model tag (e.g. qwen2.5:7b)"
             className="flex-1 rounded-xl border border-border bg-surface-2 px-3 py-2 text-xs text-text"
           />
-          <datalist id="igris-model-catalog">
-            {catalog.map((c) => (
-              <option key={c.tag} value={c.tag}>
-                {c.label}
-              </option>
-            ))}
-          </datalist>
           {pulling ? (
             <button
               type="button"

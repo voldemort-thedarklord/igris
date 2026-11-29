@@ -17,13 +17,23 @@
 }
 
 @layer base {
+  :root,
   html,
   body,
   #root {
     height: 100%;
+    color-scheme: dark;
     background-color: var(--color-bg);
     color: var(--color-text);
     font-family: var(--font-sans);
+  }
+
+  select,
+  select option,
+  select optgroup {
+    color-scheme: dark;
+    background-color: var(--color-surface-2);
+    color: var(--color-text);
   }
 
   * {

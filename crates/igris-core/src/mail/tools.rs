@@ -8,8 +8,9 @@ use crate::agent::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use crate::error::{AppError, AppResult};
 use crate::mail::smtp::send_smtp_message;
 use crate::mail::store::{
-    get_mail_account, get_thread_messages, list_mail_accounts, list_mail_messages,
-    mail_secret_user, read_mail_detail, save_mail_draft, wrap_untrusted_email, SendMailInput,
+    get_mail_account, get_thread_messages, list_mail_accounts, list_mail_contacts,
+    list_mail_messages, mail_secret_user, read_mail_detail, resolve_recipient_or_contact,
+    save_mail_contact, save_mail_draft, wrap_untrusted_email, MailContactInput, SendMailInput,
 };
 use crate::secrets::KEYRING_SERVICE;
 
@@ -18,6 +19,8 @@ pub fn register_mail_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(ReadMailTool));
     registry.register(Arc::new(SummarizeThreadTool));
     registry.register(Arc::new(DraftReplyTool));
+    registry.register(Arc::new(ListContactsTool));
+    registry.register(Arc::new(SaveContactTool));
     registry.register(Arc::new(SendMailTool));
 }
 
@@ -237,6 +240,97 @@ impl AgentTool for DraftReplyTool {
     }
 }
 
+struct ListContactsTool;
+
+#[async_trait]
+impl AgentTool for ListContactsTool {
+    fn name(&self) -> &'static str {
+        "list_contacts"
+    }
+    fn description(&self) -> &'static str {
+        "List or search saved email contacts (names and email addresses)."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Optional name or email search text" }
+            }
+        })
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let db = ctx.db.clone();
+        let contacts =
+            tokio::task::spawn_blocking(move || list_mail_contacts(&db, query.as_deref()))
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))??;
+        Ok(ToolOutput::clean(serde_json::to_string(&contacts)?))
+    }
+}
+
+struct SaveContactTool;
+
+#[async_trait]
+impl AgentTool for SaveContactTool {
+    fn name(&self) -> &'static str {
+        "save_contact"
+    }
+    fn description(&self) -> &'static str {
+        "Save or update an email contact (name and email address) for quick emailing by name."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["name", "email"],
+            "properties": {
+                "name": { "type": "string" },
+                "email": { "type": "string" },
+                "notes": { "type": "string" }
+            }
+        })
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::LowSideEffect
+    }
+    fn summarize(&self, args: &Value) -> String {
+        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let email = args.get("email").and_then(|v| v.as_str()).unwrap_or("");
+        format!("Save contact {name} <{email}>")
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::validation("Missing 'name'"))?
+            .to_string();
+        let email = args
+            .get("email")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::validation("Missing 'email'"))?
+            .to_string();
+        let notes = args
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let db = ctx.db.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let contact = save_mail_contact(&db, MailContactInput { name, email, notes })?;
+            let _ = db.checkpoint();
+            Ok::<_, AppError>(contact)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
+        Ok(ToolOutput::clean(serde_json::to_string(&saved)?))
+    }
+}
+
 struct SendMailTool;
 
 #[async_trait]
@@ -245,14 +339,15 @@ impl AgentTool for SendMailTool {
         "send_mail"
     }
     fn description(&self) -> &'static str {
-        "Send an email via the user's configured SMTP account. Always requires user approval."
+        "Send an email via the user's configured SMTP account. Accepts either an email address or a saved contact name in 'to'. Always requires user approval."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "required": ["to", "subject", "body"],
             "properties": {
-                "to": { "type": "string" },
+                "to": { "type": "string", "description": "Recipient email address or saved contact name" },
+                "cc": { "type": "string", "description": "Optional CC email address or saved contact name" },
                 "subject": { "type": "string" },
                 "body": { "type": "string" },
                 "account_id": { "type": "string" },
@@ -266,14 +361,62 @@ impl AgentTool for SendMailTool {
     fn summarize(&self, args: &Value) -> String {
         let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
         let subject = args.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-        format!("Send email to {to}: \"{subject}\"")
+        if let Some(name) = args.get("recipient_name").and_then(|v| v.as_str()) {
+            format!("Send email to {name} <{to}>: \"{subject}\"")
+        } else {
+            format!("Send email to {to}: \"{subject}\"")
+        }
     }
-    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
-        let to = args
+    async fn prepare_args(&self, ctx: &ToolContext, args: Value) -> AppResult<Value> {
+        let mut obj = args
+            .as_object()
+            .cloned()
+            .ok_or_else(|| AppError::validation("Tool arguments must be a JSON object."))?;
+        let raw_to = obj
             .get("to")
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::validation("Missing 'to'"))?
             .to_string();
+        let raw_cc = obj
+            .get("cc")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let db = ctx.db.clone();
+        let (resolved_to, resolved_cc) = tokio::task::spawn_blocking(move || {
+            let to_res = resolve_recipient_or_contact(&db, &raw_to)?;
+            let cc_res = match raw_cc {
+                Some(cc) => Some(resolve_recipient_or_contact(&db, &cc)?),
+                None => None,
+            };
+            Ok::<_, AppError>((to_res, cc_res))
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
+
+        obj.insert("to".into(), json!(resolved_to.email));
+        if let Some(name) = resolved_to.display_name {
+            obj.insert("recipient_name".into(), json!(name));
+        }
+        if let Some(cc_r) = resolved_cc {
+            obj.insert("cc".into(), json!(cc_r.email));
+        }
+        Ok(Value::Object(obj))
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let raw_to = args
+            .get("to")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::validation("Missing 'to'"))?
+            .to_string();
+        let raw_cc = args
+            .get("cc")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let subject = args
             .get("subject")
             .and_then(|v| v.as_str())
@@ -294,12 +437,20 @@ impl AgentTool for SendMailTool {
             .map(|s| s.to_string());
 
         let db = ctx.db.clone();
-        let account = tokio::task::spawn_blocking(move || match account_id_opt {
-            Some(id) => get_mail_account(&db, &id),
-            None => list_mail_accounts(&db)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| AppError::not_found("No mail account configured.")),
+        let (account, to, cc) = tokio::task::spawn_blocking(move || {
+            let to_res = resolve_recipient_or_contact(&db, &raw_to)?.email;
+            let cc_res = match raw_cc {
+                Some(c) => Some(resolve_recipient_or_contact(&db, &c)?.email),
+                None => None,
+            };
+            let acc = match account_id_opt {
+                Some(id) => get_mail_account(&db, &id)?,
+                None => list_mail_accounts(&db)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| AppError::not_found("No mail account configured."))?,
+            };
+            Ok::<_, AppError>((acc, to_res, cc_res))
         })
         .await
         .map_err(|e| AppError::internal(e.to_string()))??;
@@ -312,12 +463,62 @@ impl AgentTool for SendMailTool {
         let input = SendMailInput {
             account_id: account.id.clone(),
             to,
-            cc: None,
+            cc,
             subject,
             body,
             in_reply_to,
         };
         send_smtp_message(&account, &password, &input).await?;
         Ok(ToolOutput::clean(json!({"sent": true}).to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::secrets::InMemorySecretStore;
+
+    #[tokio::test]
+    async fn send_mail_prepare_args_resolves_contact_name() {
+        let path =
+            std::env::temp_dir().join(format!("igris_mail_tool_{}.db", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let db = Database::open(&path, secrets.as_ref()).expect("open db");
+        save_mail_contact(
+            &db,
+            MailContactInput {
+                name: "Mom".into(),
+                email: "mom@example.com".into(),
+                notes: None,
+            },
+        )
+        .unwrap();
+
+        let ctx = ToolContext {
+            db,
+            secrets,
+            workspace_dir: None,
+        };
+        let tool = SendMailTool;
+        let prepared = tool
+            .prepare_args(
+                &ctx,
+                json!({
+                    "to": "Mom",
+                    "subject": "Dinner",
+                    "body": "See you at 7pm!"
+                }),
+            )
+            .await
+            .expect("prepare args");
+        assert_eq!(prepared["to"], "mom@example.com");
+        assert_eq!(prepared["recipient_name"], "Mom");
+        assert_eq!(
+            tool.summarize(&prepared),
+            "Send email to Mom <mom@example.com>: \"Dinner\""
+        );
+
+        let _ = std::fs::remove_file(path);
     }
 }

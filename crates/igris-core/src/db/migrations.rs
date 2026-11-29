@@ -168,6 +168,20 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         );
         "#,
     ),
+    (
+        6,
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_contacts (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_contacts_name ON mail_contacts(name COLLATE NOCASE);
+        "#,
+    ),
 ];
 
 /// Runs all pending migrations inside individual transactions.

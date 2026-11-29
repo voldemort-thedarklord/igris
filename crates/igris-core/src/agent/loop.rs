@@ -271,61 +271,67 @@ where
 
             let tool_result_str = match registry.get(&tool_name) {
                 None => format!("Error: unknown tool '{tool_name}'."),
-                Some(tool) => {
-                    let risk = tool.risk();
-                    let need_approval =
-                        requires_approval(&tool_name, risk, auto_approve_low, tainted);
-                    let mut approved = true;
+                Some(tool) => match tool.prepare_args(ctx, args).await {
+                    Err(err) => format!("Tool error ({:?}): {}", err.kind, err.message),
+                    Ok(prepared_args) => {
+                        args = prepared_args;
+                        let risk = tool.risk();
+                        let need_approval =
+                            requires_approval(&tool_name, risk, auto_approve_low, tainted);
+                        let mut approved = true;
 
-                    if need_approval {
-                        let approval_id = uuid::Uuid::new_v4().to_string();
-                        let summary = tool.summarize(&args);
+                        if need_approval {
+                            let approval_id = uuid::Uuid::new_v4().to_string();
+                            let summary = tool.summarize(&args);
 
-                        let mut app_ev = ChatEvent::base(conversation_id, "approval_required");
-                        app_ev.approval_id = Some(approval_id.clone());
-                        app_ev.tool_name = Some(tool_name.clone());
-                        app_ev.args = Some(args.clone());
-                        app_ev.risk = Some(risk);
-                        app_ev.summary = Some(summary.clone());
-                        emit(app_ev);
+                            let mut app_ev = ChatEvent::base(conversation_id, "approval_required");
+                            app_ev.approval_id = Some(approval_id.clone());
+                            app_ev.tool_name = Some(tool_name.clone());
+                            app_ev.args = Some(args.clone());
+                            app_ev.risk = Some(risk);
+                            app_ev.summary = Some(summary.clone());
+                            emit(app_ev);
 
-                        let decision = approval_gate
-                            .request_approval(ApprovalRequest {
-                                id: approval_id,
-                                conversation_id: conversation_id.to_string(),
-                                tool_name: tool_name.clone(),
-                                args: args.clone(),
-                                risk,
-                                summary,
-                            })
-                            .await?;
+                            let decision = approval_gate
+                                .request_approval(ApprovalRequest {
+                                    id: approval_id,
+                                    conversation_id: conversation_id.to_string(),
+                                    tool_name: tool_name.clone(),
+                                    args: args.clone(),
+                                    risk,
+                                    summary,
+                                })
+                                .await?;
 
-                        match decision.decision {
-                            ApprovalDecision::Approve => {
-                                if let Some(edited) = decision.edited_args {
-                                    args = edited;
+                            match decision.decision {
+                                ApprovalDecision::Approve => {
+                                    if let Some(edited) = decision.edited_args {
+                                        args = edited;
+                                    }
+                                }
+                                ApprovalDecision::Deny => {
+                                    approved = false;
                                 }
                             }
-                            ApprovalDecision::Deny => {
-                                approved = false;
+                        }
+
+                        if !approved {
+                            "User denied this action.".to_string()
+                        } else {
+                            match tool.execute(ctx, args).await {
+                                Ok(out) => {
+                                    if out.taints_turn {
+                                        tainted = true;
+                                    }
+                                    out.content
+                                }
+                                Err(err) => {
+                                    format!("Tool error ({:?}): {}", err.kind, err.message)
+                                }
                             }
                         }
                     }
-
-                    if !approved {
-                        "User denied this action.".to_string()
-                    } else {
-                        match tool.execute(ctx, args).await {
-                            Ok(out) => {
-                                if out.taints_turn {
-                                    tainted = true;
-                                }
-                                out.content
-                            }
-                            Err(err) => format!("Tool error ({:?}): {}", err.kind, err.message),
-                        }
-                    }
-                }
+                },
             };
 
             let db_clone = ctx.db.clone();
