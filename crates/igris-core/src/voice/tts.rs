@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -130,6 +131,18 @@ pub fn tts_voice_catalog(tts_dir: &Path) -> Vec<TtsVoiceInfo> {
         .collect()
 }
 
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_atomic_file<F>(
     http: &reqwest::Client,
     url: &str,
@@ -144,20 +157,49 @@ async fn download_atomic_file<F>(
 where
     F: FnMut(VoiceModelProgressEvent) + Send,
 {
-    let part_path = dest_path.with_extension(format!(
-        "{}.part",
-        dest_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("tmp")
-    ));
-    let _ = tokio::fs::remove_file(&part_path).await;
+    let mut cancel_rx = cancel.clone();
+    if *cancel_rx.borrow() {
+        return Err(AppError::new(
+            ErrorKind::Cancelled,
+            "TTS voice download cancelled.",
+        ));
+    }
 
-    let resp = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::network(format!("Failed to download TTS asset: {e}")))?;
+    if let Some(parent) = dest_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            AppError::io(format!(
+                "Failed to create TTS directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tts_asset");
+    let part_path = dest_path.with_file_name(format!("{}.{}.part", file_name, uuid::Uuid::new_v4()));
+
+    on_progress(VoiceModelProgressEvent {
+        model_id: voice_id.to_string(),
+        downloaded_bytes: 0,
+        total_bytes: approx_total,
+        status: status_label.to_string(),
+    });
+
+    let resp = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            return Err(AppError::new(
+                ErrorKind::Cancelled,
+                "TTS voice download cancelled.",
+            ));
+        }
+        res = http.get(url).send() => {
+            res.map_err(|e| AppError::network(format!("Failed to download TTS asset: {e}")))?
+        }
+    };
+
     if !resp.status().is_success() {
         return Err(AppError::network(format!(
             "TTS download failed: HTTP {}",
@@ -165,32 +207,88 @@ where
         )));
     }
 
-    let total_bytes = resp.content_length().or(approx_total);
-    let mut file = tokio::fs::File::create(&part_path).await?;
+    let expected_bytes = resp.content_length();
+    let total_bytes = expected_bytes.or(approx_total);
+    let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
+        AppError::io(format!(
+            "Failed to create partial TTS file '{}': {e}",
+            part_path.display()
+        ))
+    })?;
     let mut downloaded: u64 = 0;
+    let mut last_emit_bytes: u64 = 0;
+    let mut last_emit_at = Instant::now();
     let mut stream = resp.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        if *cancel.borrow() {
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::new(
+                    ErrorKind::Cancelled,
+                    "TTS voice download cancelled.",
+                ));
+            }
+            chunk = stream.next() => chunk,
+        };
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::network(format!("TTS download stream error: {e}")));
+            }
+        };
+
+        if let Err(e) = file.write_all(&bytes).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AppError::new(
-                ErrorKind::Cancelled,
-                "TTS voice download cancelled.",
-            ));
+            return Err(AppError::io(format!(
+                "Failed to write TTS asset '{}': {e}",
+                part_path.display()
+            )));
         }
-        let bytes = chunk.map_err(|e| AppError::network(e.to_string()))?;
-        file.write_all(&bytes).await?;
+
         downloaded += bytes.len() as u64;
-        on_progress(VoiceModelProgressEvent {
-            model_id: voice_id.to_string(),
-            downloaded_bytes: downloaded,
-            total_bytes,
-            status: status_label.to_string(),
-        });
+        if downloaded - last_emit_bytes >= 256 * 1024
+            || last_emit_at.elapsed() >= Duration::from_millis(100)
+        {
+            last_emit_bytes = downloaded;
+            last_emit_at = Instant::now();
+            on_progress(VoiceModelProgressEvent {
+                model_id: voice_id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                status: status_label.to_string(),
+            });
+        }
     }
-    file.flush().await?;
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::io(format!(
+            "Failed to flush TTS asset '{}': {e}",
+            part_path.display()
+        )));
+    }
     drop(file);
+
+    if let Some(expected) = expected_bytes {
+        if downloaded != expected {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(AppError::network(format!(
+                "TTS asset download incomplete ({downloaded} of {expected} bytes)."
+            )));
+        }
+    }
 
     if downloaded < min_bytes {
         let _ = tokio::fs::remove_file(&part_path).await;
@@ -199,7 +297,13 @@ where
         )));
     }
 
-    tokio::fs::rename(&part_path, dest_path).await?;
+    if let Err(e) = tokio::fs::rename(&part_path, dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::io(format!(
+            "Failed to finalize TTS asset '{}': {e}",
+            dest_path.display()
+        )));
+    }
     Ok(downloaded)
 }
 
@@ -296,10 +400,16 @@ where
         .ok_or_else(|| AppError::validation(format!("Unknown TTS voice '{voice_id}'.")))?;
 
     let voices_dir = tts_dir.join("voices");
-    tokio::fs::create_dir_all(&voices_dir).await?;
+    tokio::fs::create_dir_all(&voices_dir).await.map_err(|e| {
+        AppError::io(format!(
+            "Failed to create TTS voices directory '{}': {e}",
+            voices_dir.display()
+        ))
+    })?;
 
     let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| AppError::network(e.to_string()))?;
 
@@ -310,11 +420,11 @@ where
                 "Prebuilt Piper neural TTS binary is not available for this CPU/OS; using system male voice.",
             )
         })?;
-        let archive_path = tts_dir.join(if is_zip {
-            "piper_engine.zip"
-        } else {
-            "piper_engine.tar.gz"
-        });
+        let archive_path = tts_dir.join(format!(
+            "piper_engine.{}.{}",
+            uuid::Uuid::new_v4(),
+            if is_zip { "zip" } else { "tar.gz" }
+        ));
 
         download_atomic_file(
             &http,
@@ -369,12 +479,13 @@ where
     }
 
     if !onnx_path.is_file() {
+        let dl_label = format!("Downloading {}...", spec.label);
         download_atomic_file(
             &http,
             spec.onnx_url,
             &onnx_path,
             voice_id,
-            "downloading",
+            &dl_label,
             Some(spec.approx_size_bytes),
             1_000_000,
             &mut on_progress,
@@ -1182,5 +1293,74 @@ mod tests {
             .chunks_exact(2)
             .any(|c| i16::from_le_bytes([c[0], c[1]]).abs() > 200);
         assert!(has_signal, "expected non-silent male PCM output from Piper");
+    }
+
+    #[tokio::test]
+    async fn concurrent_tts_atomic_downloads_succeed_without_race() {
+        let dir = std::env::temp_dir().join(format!("igris_tts_concurrent_{}", uuid::Uuid::new_v4()));
+        let dest_path = dir.join("voices").join("en_US-ryan-high.onnx.json");
+        let payload = br#"{"audio":{"sample_rate":22050}}"#.repeat(32);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
+        let addr = server.server_addr().to_ip().expect("ip addr");
+        let url = format!("http://{addr}/en_US-ryan-high.onnx.json");
+
+        let payload_srv = payload.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(req) = server.recv() {
+                    let resp = tiny_http::Response::from_data(payload_srv.clone());
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder().build().expect("http client");
+        let (_tx1, rx1) = watch::channel(false);
+        let (_tx2, rx2) = watch::channel(false);
+        let mut cb1 = |_| {};
+        let mut cb2 = |_| {};
+
+        let (r1, r2) = tokio::join!(
+            download_atomic_file(
+                &http,
+                &url,
+                &dest_path,
+                "en_US-ryan-high",
+                "Downloading voice config...",
+                Some(payload.len() as u64),
+                64,
+                &mut cb1,
+                &rx1,
+            ),
+            download_atomic_file(
+                &http,
+                &url,
+                &dest_path,
+                "en_US-ryan-high",
+                "Downloading voice config...",
+                Some(payload.len() as u64),
+                64,
+                &mut cb2,
+                &rx2,
+            ),
+        );
+
+        assert_eq!(r1.expect("first atomic download"), payload.len() as u64);
+        assert_eq!(r2.expect("second atomic download"), payload.len() as u64);
+        assert_eq!(std::fs::read(&dest_path).expect("read dest"), payload);
+        let leftover_parts = std::fs::read_dir(dest_path.parent().unwrap())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".part"))
+            })
+            .count();
+        assert_eq!(leftover_parts, 0);
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

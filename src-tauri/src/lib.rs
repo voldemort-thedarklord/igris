@@ -210,7 +210,6 @@ pub fn run() {
                         .any(|v| v.installed)
                 {
                     let app_tts = app.handle().clone();
-                    let tts_dir_c = tts_dir.clone();
                     let target_voice = if igris_core::voice::tts::tts_voice_catalog(&tts_dir)
                         .iter()
                         .any(|v| v.id == vcfg.tts_voice)
@@ -221,25 +220,11 @@ pub fn run() {
                     };
                     tauri::async_runtime::spawn(async move {
                         tracing::info!(voice = %target_voice, "Auto-installing Piper neural male voice in background");
-                        let (tx, rx) = tokio::sync::watch::channel(false);
-                        {
-                            let st = app_tts.state::<state::AppState>();
-                            *st.tts_download_cancel.lock().await = Some(tx);
-                        }
-                        let app_emit = app_tts.clone();
-                        let res = igris_core::voice::tts::download_tts_voice(
-                            &tts_dir_c,
-                            &target_voice,
-                            move |ev| {
-                                let _ = app_emit.emit("voice://tts-progress", ev);
-                            },
-                            rx,
+                        let res = commands::voice::start_or_join_tts_download(
+                            app_tts,
+                            target_voice.clone(),
                         )
                         .await;
-                        {
-                            let st = app_tts.state::<state::AppState>();
-                            *st.tts_download_cancel.lock().await = None;
-                        }
                         match res {
                             Ok(_) => tracing::info!(voice = %target_voice, "Piper neural male voice ready"),
                             Err(err) => tracing::warn!(voice = %target_voice, error = %err.message, "Background Piper neural voice install skipped"),
@@ -362,6 +347,7 @@ pub fn run() {
             commands::voice::list_whisper_models,
             commands::voice::download_whisper_model,
             commands::voice::cancel_whisper_download,
+            commands::voice::get_active_voice_downloads,
             commands::voice::start_voice_listening,
             commands::voice::stop_voice_listening,
             commands::voice::speak_text,

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -83,10 +84,21 @@ pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> AppResult<PathBu
     Ok(models_dir.join(info.filename))
 }
 
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 pub async fn download_whisper_model<F>(
     models_dir: &Path,
     model_id: &str,
-    mut on_progress: F,
+    on_progress: F,
     cancel: watch::Receiver<bool>,
 ) -> AppResult<PathBuf>
 where
@@ -97,36 +109,88 @@ where
         .find(|m| m.id == model_id)
         .ok_or_else(|| AppError::validation(format!("Unknown Whisper model '{model_id}'.")))?;
 
-    tokio::fs::create_dir_all(models_dir).await?;
-    let dest_path = models_dir.join(&info.filename);
+    download_whisper_model_from_url(
+        models_dir,
+        model_id,
+        &info.label,
+        &info.filename,
+        &info.url,
+        info.approx_size_bytes,
+        1_000_000,
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_whisper_model_from_url<F>(
+    models_dir: &Path,
+    model_id: &str,
+    label: &str,
+    filename: &str,
+    url: &str,
+    approx_size_bytes: u64,
+    min_bytes: u64,
+    mut on_progress: F,
+    mut cancel: watch::Receiver<bool>,
+) -> AppResult<PathBuf>
+where
+    F: FnMut(VoiceModelProgressEvent) + Send,
+{
+    if *cancel.borrow() {
+        return Err(AppError::new(
+            ErrorKind::Cancelled,
+            "Whisper model download cancelled.",
+        ));
+    }
+
+    tokio::fs::create_dir_all(models_dir).await.map_err(|e| {
+        AppError::io(format!(
+            "Failed to create Whisper models directory '{}': {e}",
+            models_dir.display()
+        ))
+    })?;
+
+    let dest_path = models_dir.join(filename);
     if dest_path.is_file() {
         on_progress(VoiceModelProgressEvent {
             model_id: model_id.to_string(),
-            downloaded_bytes: info.approx_size_bytes,
-            total_bytes: Some(info.approx_size_bytes),
+            downloaded_bytes: approx_size_bytes,
+            total_bytes: Some(approx_size_bytes),
             status: "ready".into(),
         });
         return Ok(dest_path);
     }
 
-    let part_path = models_dir.join(format!("{}.part", info.filename));
+    let part_path = models_dir.join(format!("{filename}.{}.part", uuid::Uuid::new_v4()));
+    let status_label = format!("Downloading {label}...");
     on_progress(VoiceModelProgressEvent {
         model_id: model_id.to_string(),
         downloaded_bytes: 0,
-        total_bytes: Some(info.approx_size_bytes),
-        status: format!("Downloading {}...", info.label),
+        total_bytes: Some(approx_size_bytes),
+        status: status_label.clone(),
     });
 
     let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| AppError::network(e.to_string()))?;
 
-    let resp = http
-        .get(&info.url)
-        .send()
-        .await
-        .map_err(|e| AppError::network(format!("Failed to download Whisper model: {e}")))?;
+    let resp = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel) => {
+            return Err(AppError::new(
+                ErrorKind::Cancelled,
+                "Whisper model download cancelled.",
+            ));
+        }
+        res = http.get(url).send() => {
+            res.map_err(|e| AppError::network(format!("Failed to download Whisper model: {e}")))?
+        }
+    };
+
     if !resp.status().is_success() {
         return Err(AppError::network(format!(
             "Whisper model download failed: HTTP {}",
@@ -134,41 +198,106 @@ where
         )));
     }
 
-    let total_bytes = resp.content_length().or(Some(info.approx_size_bytes));
-    let mut file = tokio::fs::File::create(&part_path).await?;
+    let expected_bytes = resp.content_length();
+    let total_bytes = expected_bytes.or(Some(approx_size_bytes));
+    let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
+        AppError::io(format!(
+            "Failed to create partial Whisper file '{}': {e}",
+            part_path.display()
+        ))
+    })?;
     let mut downloaded: u64 = 0;
+    let mut last_emit_bytes: u64 = 0;
+    let mut last_emit_at = Instant::now();
     let mut stream = resp.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        if *cancel.borrow() {
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::new(
+                    ErrorKind::Cancelled,
+                    "Whisper model download cancelled.",
+                ));
+            }
+            chunk = stream.next() => chunk,
+        };
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::network(format!(
+                    "Whisper model download stream error: {e}"
+                )));
+            }
+        };
+
+        if let Err(e) = file.write_all(&bytes).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AppError::new(
-                ErrorKind::Cancelled,
-                "Whisper model download cancelled.",
-            ));
+            return Err(AppError::io(format!(
+                "Failed to write Whisper model '{}': {e}",
+                part_path.display()
+            )));
         }
-        let bytes = chunk.map_err(|e| AppError::network(e.to_string()))?;
-        file.write_all(&bytes).await?;
+
         downloaded += bytes.len() as u64;
-        on_progress(VoiceModelProgressEvent {
-            model_id: model_id.to_string(),
-            downloaded_bytes: downloaded,
-            total_bytes,
-            status: "downloading".into(),
-        });
+        if downloaded - last_emit_bytes >= 256 * 1024
+            || last_emit_at.elapsed() >= Duration::from_millis(100)
+        {
+            last_emit_bytes = downloaded;
+            last_emit_at = Instant::now();
+            on_progress(VoiceModelProgressEvent {
+                model_id: model_id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                status: status_label.clone(),
+            });
+        }
     }
-    file.flush().await?;
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::io(format!(
+            "Failed to flush Whisper model '{}': {e}",
+            part_path.display()
+        )));
+    }
     drop(file);
 
-    if downloaded < 1_000_000 {
+    if let Some(expected) = expected_bytes {
+        if downloaded != expected {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(AppError::network(format!(
+                "Whisper model download incomplete ({downloaded} of {expected} bytes)."
+            )));
+        }
+    }
+
+    if downloaded < min_bytes {
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err(AppError::validation(
             "Downloaded Whisper model failed minimum size verification.",
         ));
     }
 
-    tokio::fs::rename(&part_path, &dest_path).await?;
+    if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::io(format!(
+            "Failed to finalize Whisper model '{}': {e}",
+            dest_path.display()
+        )));
+    }
+
     on_progress(VoiceModelProgressEvent {
         model_id: model_id.to_string(),
         downloaded_bytes: downloaded,
@@ -347,5 +476,208 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(wav_path);
+    }
+
+    fn count_part_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".part"))
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn concurrent_whisper_downloads_do_not_fail_with_enoent() {
+        let dir = std::env::temp_dir().join(format!("igris_stt_concurrent_{}", uuid::Uuid::new_v4()));
+        let payload = vec![0x42u8; 4096];
+
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
+        let addr = server.server_addr().to_ip().expect("ip addr");
+        let url = format!("http://{addr}/ggml-test.bin");
+
+        let payload_srv = payload.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(req) = server.recv() {
+                    let resp = tiny_http::Response::from_data(payload_srv.clone());
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+
+        let (_tx1, rx1) = watch::channel(false);
+        let (_tx2, rx2) = watch::channel(false);
+
+        let (r1, r2) = tokio::join!(
+            download_whisper_model_from_url(
+                &dir,
+                "small.en",
+                "Whisper Small English",
+                "ggml-test.bin",
+                &url,
+                4096,
+                1024,
+                |_| {},
+                rx1,
+            ),
+            download_whisper_model_from_url(
+                &dir,
+                "small.en",
+                "Whisper Small English",
+                "ggml-test.bin",
+                &url,
+                4096,
+                1024,
+                |_| {},
+                rx2,
+            )
+        );
+
+        let p1 = r1.expect("first download must succeed");
+        let p2 = r2.expect("second concurrent download must succeed without ENOENT");
+        assert_eq!(p1, p2);
+        assert_eq!(std::fs::read(&p1).expect("read model"), payload);
+        assert_eq!(count_part_files(&dir), 0);
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_whisper_download_is_rejected_and_cleaned_up() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("igris_stt_trunc_{}", uuid::Uuid::new_v4()));
+
+        // Case 1: Content-Length larger than actual bytes sent
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("addr");
+        let url_cl = format!("http://{addr}/ggml-trunc.bin");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let header = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header);
+                let _ = stream.write_all(&vec![0x11u8; 1024]);
+                let _ = stream.flush();
+            }
+        });
+
+        let (_tx, rx) = watch::channel(false);
+        let err = download_whisper_model_from_url(
+            &dir,
+            "small.en",
+            "Whisper Small English",
+            "ggml-trunc.bin",
+            &url_cl,
+            4096,
+            512,
+            |_| {},
+            rx,
+        )
+        .await
+        .expect_err("truncated Content-Length download must fail");
+        assert!(
+            matches!(err.kind, ErrorKind::Network | ErrorKind::Io),
+            "unexpected error: {err:?}"
+        );
+        assert!(!dir.join("ggml-trunc.bin").exists());
+        assert_eq!(count_part_files(&dir), 0);
+        let _ = handle.join();
+
+        // Case 2: Valid Content-Length but below minimum size threshold
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind server");
+        let saddr = server.server_addr().to_ip().expect("ip");
+        let url_small = format!("http://{saddr}/ggml-small.bin");
+        let shandle = std::thread::spawn(move || {
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(vec![0x22u8; 128]));
+            }
+        });
+        let (_tx2, rx2) = watch::channel(false);
+        let err2 = download_whisper_model_from_url(
+            &dir,
+            "small.en",
+            "Whisper Small English",
+            "ggml-small.bin",
+            &url_small,
+            4096,
+            1024,
+            |_| {},
+            rx2,
+        )
+        .await
+        .expect_err("too-small download must fail");
+        assert_eq!(err2.kind, ErrorKind::Validation);
+        assert!(!dir.join("ggml-small.bin").exists());
+        assert_eq!(count_part_files(&dir), 0);
+        let _ = shandle.join();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_whisper_download_cleans_up_part_file() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("igris_stt_cancel_{}", uuid::Uuid::new_v4()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/ggml-cancel.bin");
+
+        let (tx, rx) = watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let header = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header);
+                let _ = stream.write_all(&vec![0x33u8; 2048]);
+                let _ = stream.flush();
+                let _ = started_tx.send(());
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+
+        let dl_handle = tokio::spawn({
+            let dir = dir.clone();
+            async move {
+                download_whisper_model_from_url(
+                    &dir,
+                    "small.en",
+                    "Whisper Small English",
+                    "ggml-cancel.bin",
+                    &url,
+                    65536,
+                    1024,
+                    |_| {},
+                    rx,
+                )
+                .await
+            }
+        });
+
+        let _ = started_rx.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+
+        let err = dl_handle
+            .await
+            .expect("join")
+            .expect_err("cancelled download must return Err");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert!(!dir.join("ggml-cancel.bin").exists());
+        assert_eq!(count_part_files(&dir), 0);
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

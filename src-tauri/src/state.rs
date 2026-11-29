@@ -15,9 +15,17 @@ use igris_core::secrets::{KeyringStore, SecretStore};
 use igris_core::settings::get_setting;
 use igris_core::voice::engine::VoiceController;
 use igris_core::voice::tts::SpeechSynthesizer;
-use igris_core::voice::VoiceConfig;
+use igris_core::voice::{VoiceConfig, VoiceModelProgressEvent};
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing_appender::non_blocking::WorkerGuard;
+
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadEntry {
+    pub model_id: String,
+    pub cancel_tx: watch::Sender<bool>,
+    pub progress: Arc<std::sync::Mutex<VoiceModelProgressEvent>>,
+    pub done_rx: watch::Receiver<Option<Result<(), AppError>>>,
+}
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
@@ -30,8 +38,8 @@ pub struct AppState {
     pub tts_dir: PathBuf,
     pub default_workspace_dir: PathBuf,
     pub pull_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
-    pub voice_download_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
-    pub tts_download_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pub active_whisper_download: Arc<Mutex<Option<ActiveDownloadEntry>>>,
+    pub active_tts_download: Arc<Mutex<Option<ActiveDownloadEntry>>>,
     pub chat_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
     pub proc_mgr: Arc<ProjectProcessManager>,
@@ -71,8 +79,8 @@ impl AppState {
             tts_dir: tts_dir.clone(),
             default_workspace_dir,
             pull_cancel: Arc::new(Mutex::new(None)),
-            voice_download_cancel: Arc::new(Mutex::new(None)),
-            tts_download_cancel: Arc::new(Mutex::new(None)),
+            active_whisper_download: Arc::new(Mutex::new(None)),
+            active_tts_download: Arc::new(Mutex::new(None)),
             chat_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             proc_mgr: Arc::new(ProjectProcessManager::new()),

@@ -109,7 +109,7 @@ export function App() {
       });
     void events
       .onTtsProgress((ev) => {
-        if (ev.status === "ready") {
+        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
           setTtsInstallLabel(null);
         } else if (ev.total_bytes && ev.total_bytes > 0) {
           const pct = Math.min(99, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));

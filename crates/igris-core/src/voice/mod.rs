@@ -125,6 +125,13 @@ pub struct VoiceModelProgressEvent {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ActiveVoiceDownloads {
+    pub whisper: Option<VoiceModelProgressEvent>,
+    pub tts: Option<VoiceModelProgressEvent>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

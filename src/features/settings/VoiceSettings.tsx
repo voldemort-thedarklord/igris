@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, Mic, Volume2 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { events } from "../../lib/events";
@@ -8,7 +8,15 @@ import { DarkSelect } from "../../components/DarkSelect";
 import type { AudioDeviceInfo } from "../../bindings/AudioDeviceInfo";
 import type { TtsVoiceInfo } from "../../bindings/TtsVoiceInfo";
 import type { VoiceConfig } from "../../bindings/VoiceConfig";
+import type { VoiceModelProgressEvent } from "../../bindings/VoiceModelProgressEvent";
 import type { WhisperModelInfo } from "../../bindings/WhisperModelInfo";
+
+function formatProgressLabel(ev: VoiceModelProgressEvent): string {
+  if (ev.total_bytes && ev.total_bytes > 0) {
+    return `${ev.status} (${formatBytes(ev.downloaded_bytes)} / ${formatBytes(ev.total_bytes)})`;
+  }
+  return ev.status;
+}
 
 export function VoiceSettings() {
   const [config, setConfig] = useState<VoiceConfig | null>(null);
@@ -22,57 +30,120 @@ export function VoiceSettings() {
   const [ttsPct, setTtsPct] = useState<number | null>(null);
   const [ttsStatus, setTtsStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const localDownloadRef = useRef({ whisper: false, tts: false });
 
-  const loadAll = async () => {
+  const loadAll = useCallback(async () => {
     try {
-      const [cfg, mods, ttsList, devs] = await Promise.all([
+      const [cfg, mods, ttsList, devs, active] = await Promise.all([
         api.getVoiceConfig(),
         api.listWhisperModels(),
         api.listTtsVoices(),
         api.listAudioInputs().catch(() => [] as AudioDeviceInfo[]),
+        api.getActiveVoiceDownloads().catch(() => ({ whisper: null, tts: null })),
       ]);
+      if (!mountedRef.current) return;
       setConfig(cfg);
       setModels(mods);
       setVoices(ttsList);
       setDevices(devs);
+
+      if (active.whisper) {
+        setDownloadingId(active.whisper.model_id);
+        setDlStatus(formatProgressLabel(active.whisper));
+        setDlPct(
+          active.whisper.total_bytes && active.whisper.total_bytes > 0
+            ? Math.min(100, (active.whisper.downloaded_bytes / active.whisper.total_bytes) * 100)
+            : null
+        );
+      } else if (!localDownloadRef.current.whisper) {
+        setDownloadingId(null);
+        setDlPct(null);
+        setDlStatus("");
+      }
+
+      if (active.tts) {
+        setDownloadingVoiceId(active.tts.model_id);
+        setTtsStatus(formatProgressLabel(active.tts));
+        setTtsPct(
+          active.tts.total_bytes && active.tts.total_bytes > 0
+            ? Math.min(100, (active.tts.downloaded_bytes / active.tts.total_bytes) * 100)
+            : null
+        );
+      } else if (!localDownloadRef.current.tts) {
+        setDownloadingVoiceId(null);
+        setTtsPct(null);
+        setTtsStatus("");
+      }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(normalizeError(err).message);
     }
-  };
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadAll();
+    let isMounted = true;
     let unlisten: (() => void) | undefined;
     let unlistenTts: (() => void) | undefined;
     void events
       .onVoiceModelProgress((ev) => {
-        setDlStatus(ev.status);
+        if (!isMounted) return;
+        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
+          setDownloadingId(null);
+          setDlPct(null);
+          setDlStatus("");
+          void loadAll();
+          return;
+        }
+        setDownloadingId(ev.model_id);
+        setDlStatus(formatProgressLabel(ev));
         if (ev.total_bytes && ev.total_bytes > 0) {
-          setDlPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+          setDlPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
         } else {
           setDlPct(null);
         }
       })
       .then((fn) => {
+        if (!isMounted) {
+          fn();
+          return;
+        }
         unlisten = fn;
       });
     void events
       .onTtsProgress((ev) => {
-        setTtsStatus(ev.status);
+        if (!isMounted) return;
+        if (ev.status === "ready" || ev.status === "cancelled" || ev.status === "error") {
+          setDownloadingVoiceId(null);
+          setTtsPct(null);
+          setTtsStatus("");
+          void loadAll();
+          return;
+        }
+        setDownloadingVoiceId(ev.model_id);
+        setTtsStatus(formatProgressLabel(ev));
         if (ev.total_bytes && ev.total_bytes > 0) {
-          setTtsPct((ev.downloaded_bytes / ev.total_bytes) * 100);
+          setTtsPct(Math.min(100, (ev.downloaded_bytes / ev.total_bytes) * 100));
         } else {
           setTtsPct(null);
         }
       })
       .then((fn) => {
+        if (!isMounted) {
+          fn();
+          return;
+        }
         unlistenTts = fn;
       });
     return () => {
+      isMounted = false;
+      mountedRef.current = false;
       unlisten?.();
       unlistenTts?.();
     };
-  }, []);
+  }, [loadAll]);
 
   const updateConfig = async (patch: Partial<VoiceConfig>) => {
     if (!config) return;
@@ -88,32 +159,50 @@ export function VoiceSettings() {
   };
 
   const handleDownloadModel = async (modelId: string) => {
+    localDownloadRef.current.whisper = true;
     setDownloadingId(modelId);
     setError(null);
     setDlPct(null);
     setDlStatus(`Downloading ${modelId}...`);
     try {
       await api.downloadWhisperModel(modelId);
-      await loadAll();
     } catch (err) {
-      setError(normalizeError(err).message);
+      const norm = normalizeError(err);
+      if (norm.kind !== "Cancelled" && mountedRef.current) {
+        setError(norm.message);
+      }
     } finally {
-      setDownloadingId(null);
+      localDownloadRef.current.whisper = false;
+      if (mountedRef.current) {
+        setDownloadingId(null);
+        setDlPct(null);
+        setDlStatus("");
+      }
+      await loadAll();
     }
   };
 
   const handleDownloadVoice = async (voiceId: string) => {
+    localDownloadRef.current.tts = true;
     setDownloadingVoiceId(voiceId);
     setError(null);
     setTtsPct(null);
     setTtsStatus(`Downloading ${voiceId}...`);
     try {
       await api.downloadTtsVoice(voiceId);
-      await loadAll();
     } catch (err) {
-      setError(normalizeError(err).message);
+      const norm = normalizeError(err);
+      if (norm.kind !== "Cancelled" && mountedRef.current) {
+        setError(norm.message);
+      }
     } finally {
-      setDownloadingVoiceId(null);
+      localDownloadRef.current.tts = false;
+      if (mountedRef.current) {
+        setDownloadingVoiceId(null);
+        setTtsPct(null);
+        setTtsStatus("");
+      }
+      await loadAll();
     }
   };
 

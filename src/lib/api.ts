@@ -30,6 +30,7 @@ import type { VoiceState } from "../bindings/VoiceState";
 import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
 import type { WhisperModelInfo } from "../bindings/WhisperModelInfo";
 import type { TtsVoiceInfo } from "../bindings/TtsVoiceInfo";
+import type { ActiveVoiceDownloads } from "../bindings/ActiveVoiceDownloads";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -174,6 +175,7 @@ export const api = {
   downloadWhisperModel: (modelId: string) =>
     invoke<void>("download_whisper_model", { modelId }),
   cancelWhisperDownload: () => invoke<void>("cancel_whisper_download"),
+  getActiveVoiceDownloads: () => invoke<ActiveVoiceDownloads>("get_active_voice_downloads"),
   startVoiceListening: () => invoke<void>("start_voice_listening"),
   stopVoiceListening: () => invoke<void>("stop_voice_listening"),
   speakText: (text: string) => invoke<void>("speak_text", { text }),
