@@ -43,6 +43,7 @@ export function App() {
   const [wakeWord, setWakeWord] = useState("hey igris");
   const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
+  const [ttsInstallLabel, setTtsInstallLabel] = useState<string | null>(null);
 
   const loadInfo = async () => {
     setLoading(true);
@@ -89,17 +90,36 @@ export function App() {
 
     let unlistenVoice: (() => void) | undefined;
     let unlistenVoiceCmd: (() => void) | undefined;
+    let unlistenTts: (() => void) | undefined;
     void events
       .onVoiceEvent((ev) => {
         setVoiceState(ev.state);
         if (ev.transcript) setVoiceTranscript(ev.transcript);
         if (ev.message !== undefined) setVoiceMessage(ev.message);
-        if (ev.kind === "wake_word_detected" || ev.kind === "command_transcribed") {
+        if (
+          ev.kind === "wake_word_detected" ||
+          ev.kind === "barge_in_stop" ||
+          ev.kind === "command_transcribed"
+        ) {
           setActiveSection("chat");
         }
       })
       .then((fn) => {
         unlistenVoice = fn;
+      });
+    void events
+      .onTtsProgress((ev) => {
+        if (ev.status === "ready") {
+          setTtsInstallLabel(null);
+        } else if (ev.total_bytes && ev.total_bytes > 0) {
+          const pct = Math.min(99, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));
+          setTtsInstallLabel(`Installing natural male voice... ${pct}%`);
+        } else {
+          setTtsInstallLabel(`Installing natural male voice... (${ev.status})`);
+        }
+      })
+      .then((fn) => {
+        unlistenTts = fn;
       });
     void events
       .onVoiceCommand((ev) => {
@@ -118,6 +138,7 @@ export function App() {
       clearInterval(timer);
       unlistenVoice?.();
       unlistenVoiceCmd?.();
+      unlistenTts?.();
     };
   }, [appInfo?.setup_complete, setActiveSection, setPendingVoiceCommand]);
 
@@ -208,6 +229,7 @@ export function App() {
           wakeWord={wakeWord}
           lastTranscript={voiceTranscript}
           message={voiceMessage}
+          ttsInstallLabel={ttsInstallLabel}
           onStopListening={() => void api.stopVoiceListening()}
           onStopSpeaking={() => void api.stopSpeaking()}
           onToggleWake={() => void api.toggleWakeWord(false)}

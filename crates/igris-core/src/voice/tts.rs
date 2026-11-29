@@ -24,8 +24,17 @@ struct TtsVoiceCatalogSpec {
 
 const TTS_VOICES: &[TtsVoiceCatalogSpec] = &[
     TtsVoiceCatalogSpec {
+        id: "en_US-ryan-high",
+        label: "Ryan HD — Natural Male (US, Studio Quality)",
+        accent: "US",
+        gender: "male",
+        approx_size_bytes: 120_786_792,
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx.json",
+    },
+    TtsVoiceCatalogSpec {
         id: "en_US-ryan-medium",
-        label: "Ryan — Natural Male (US, Balanced)",
+        label: "Ryan — Natural Male (US, Fast)",
         accent: "US",
         gender: "male",
         approx_size_bytes: 63_201_294,
@@ -40,15 +49,6 @@ const TTS_VOICES: &[TtsVoiceCatalogSpec] = &[
         approx_size_bytes: 63_201_294,
         onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx",
         json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json",
-    },
-    TtsVoiceCatalogSpec {
-        id: "en_US-ryan-high",
-        label: "Ryan HD — Studio Male (US, High Quality)",
-        accent: "US",
-        gender: "male",
-        approx_size_bytes: 120_786_792,
-        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx",
-        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/high/en_US-ryan-high.onnx.json",
     },
 ];
 
@@ -441,6 +441,68 @@ pub fn sanitize_for_speech(markdown: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Phase-continuous linear resampler so streamed Piper stdout chunks play smoothly with zero clicks.
+pub struct StreamingLinearResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    phase: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StreamingLinearResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(1),
+            dst_rate: dst_rate.max(1),
+            phase: 0.0,
+            prev_sample: None,
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if self.src_rate == self.dst_rate {
+            self.prev_sample = samples.last().copied();
+            return samples.to_vec();
+        }
+
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let est_out =
+            ((samples.len() as f64) * (self.dst_rate as f64) / (self.src_rate as f64)).ceil()
+                as usize
+                + 2;
+        let mut out = Vec::with_capacity(est_out);
+
+        let mut buf: Vec<f32> = Vec::with_capacity(samples.len() + 1);
+        let offset = if let Some(prev) = self.prev_sample {
+            buf.push(prev);
+            1.0
+        } else {
+            0.0
+        };
+        buf.extend_from_slice(samples);
+
+        let mut pos = self.phase + offset;
+        let max_pos = (buf.len() - 1) as f64;
+        while pos < max_pos {
+            let idx = pos.floor() as usize;
+            let frac = (pos - idx as f64) as f32;
+            let s0 = buf[idx];
+            let s1 = buf[idx + 1];
+            out.push(s0 * (1.0 - frac) + s1 * frac);
+            pos += step;
+        }
+
+        // Preserve fractional offset relative to the last sample of this chunk so the next
+        // chunk picks up seamlessly at `prev_sample = samples.last()` with phase in [0, step).
+        self.phase = pos - (buf.len() - 1) as f64;
+        self.prev_sample = samples.last().copied();
+        out
+    }
+}
+
 /// Linearly resamples mono `f32` PCM from `src_rate` to `dst_rate`.
 pub fn resample_mono_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if samples.is_empty() || src_rate == 0 || dst_rate == 0 {
@@ -516,6 +578,10 @@ impl SpeechSynthesizer {
         }
     }
 
+    pub fn was_interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+
     pub fn stop(&self) {
         self.interrupt.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_child.lock() {
@@ -570,9 +636,13 @@ impl SpeechSynthesizer {
             json.to_str().unwrap_or_default(),
             "--output_raw",
             "--sentence_silence",
-            "0.22",
+            "0.28",
             "--length_scale",
-            "1.02",
+            "1.0",
+            "--noise_scale",
+            "0.667",
+            "--noise_w",
+            "0.8",
         ])
         .current_dir(piper_dir)
         .stdin(Stdio::piped())
@@ -874,6 +944,7 @@ fn play_pcm_stream_via_cpal<R: Read + Send + 'static>(
     let reader_handle = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut leftover: Option<u8> = None;
+        let mut resampler = StreamingLinearResampler::new(src_rate, dst_rate);
         let max_buffered = (dst_rate as usize).saturating_mul(2);
 
         loop {
@@ -900,16 +971,18 @@ fn play_pcm_stream_via_cpal<R: Read + Send + 'static>(
                         leftover = Some(rem);
                     }
 
-                    let resampled = resample_mono_linear(&mono, src_rate, dst_rate);
+                    let resampled = resampler.push(&mono);
                     while !int_w.load(Ordering::SeqCst) {
                         let len = queue_w.lock().map(|g| g.len()).unwrap_or(0);
                         if len < max_buffered {
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    if let Ok(mut g) = queue_w.lock() {
-                        g.extend(resampled);
+                    if !int_w.load(Ordering::SeqCst) {
+                        if let Ok(mut g) = queue_w.lock() {
+                            g.extend(resampled);
+                        }
                     }
                 }
                 Err(_) => break,
@@ -921,10 +994,10 @@ fn play_pcm_stream_via_cpal<R: Read + Send + 'static>(
     while !interrupt.load(Ordering::SeqCst) {
         let empty = queue.lock().map(|g| g.is_empty()).unwrap_or(true);
         if producer_done.load(Ordering::SeqCst) && empty {
-            std::thread::sleep(std::time::Duration::from_millis(90));
+            std::thread::sleep(std::time::Duration::from_millis(80));
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
     let _ = reader_handle.join();
@@ -1032,8 +1105,30 @@ mod tests {
         assert_eq!(same.len(), input.len());
     }
 
+    #[test]
+    fn streaming_resampler_has_no_chunk_boundary_discontinuity() {
+        // Linear ramp streamed in odd-sized chunks must stay strictly monotonic & continuous
+        let ramp: Vec<f32> = (0..300).map(|i| i as f32 / 300.0).collect();
+        let mut r = StreamingLinearResampler::new(22_050, 48_000);
+        let mut streamed = Vec::new();
+        for chunk in ramp.chunks(37) {
+            streamed.extend(r.push(chunk));
+        }
+        assert!(streamed.len() > 600);
+        for w in streamed.windows(2) {
+            let diff = w[1] - w[0];
+            assert!(
+                diff >= -1e-6 && diff < 0.005,
+                "discontinuity between {} and {} (diff={})",
+                w[0],
+                w[1],
+                diff
+            );
+        }
+    }
+
     #[tokio::test]
-    #[ignore = "downloads Piper runtime + en_US-ryan-medium (~88MB) and synthesizes male PCM"]
+    #[ignore = "downloads Piper runtime + en_US-ryan-high (~145MB) and synthesizes male PCM"]
     async fn live_piper_downloads_and_synthesizes_male_voice() {
         use std::io::Write;
         let tts_dir = std::env::temp_dir().join("igris_piper_live_test");

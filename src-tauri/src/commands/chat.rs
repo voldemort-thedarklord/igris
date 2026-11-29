@@ -171,17 +171,17 @@ pub async fn launch_agent_turn(
                     let app_s = app_for_approval.clone();
                     tokio::spawn(async move {
                         let st = app_s.state::<AppState>();
-                        st.voice_ctrl.set_muted_for_speech(true);
+                        st.voice_ctrl.set_speaking(true);
                         let tts = st.tts.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             tts.speak_blocking("Please review and approve this action on screen.")
                         })
                         .await;
-                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                        app_s
-                            .state::<AppState>()
-                            .voice_ctrl
-                            .set_muted_for_speech(false);
+                        let st_done = app_s.state::<AppState>();
+                        if !st_done.tts.was_interrupted() {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            st_done.voice_ctrl.set_speaking(false);
+                        }
                     });
                 }
                 let _ = app_emit.emit("chat://event", ev);
@@ -211,13 +211,14 @@ pub async fn launch_agent_turn(
                 .unwrap_or_default();
             if !spoken.trim().is_empty() {
                 let st = app.state::<AppState>();
-                st.voice_ctrl.set_muted_for_speech(true);
+                st.voice_ctrl.set_speaking(true);
                 let tts = st.tts.clone();
                 let _ = tokio::task::spawn_blocking(move || tts.speak_blocking(&spoken)).await;
-                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                app.state::<AppState>()
-                    .voice_ctrl
-                    .set_muted_for_speech(false);
+                let st_done = app.state::<AppState>();
+                if !st_done.tts.was_interrupted() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    st_done.voice_ctrl.set_speaking(false);
+                }
             }
         }
 

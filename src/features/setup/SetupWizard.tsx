@@ -45,7 +45,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
   const [recommendedWhisper, setRecommendedWhisper] = useState("base.en");
   const [selectedWhisper, setSelectedWhisper] = useState("base.en");
   const [ttsVoices, setTtsVoices] = useState<TtsVoiceInfo[]>([]);
-  const [selectedTtsVoice, setSelectedTtsVoice] = useState("en_US-ryan-medium");
+  const [selectedTtsVoice, setSelectedTtsVoice] = useState("en_US-ryan-high");
   const [enableWakeWord, setEnableWakeWord] = useState(true);
   const [enableAutostart, setEnableAutostart] = useState(true);
 
@@ -462,7 +462,7 @@ export function SetupWizard({ platform, onComplete }: SetupWizardProps) {
             <div className="rounded-xl border border-border bg-bg p-3.5 text-xs text-muted">
               Recommended voice stack: Whisper{" "}
               <strong className="text-text">{recommendedWhisper}</strong> + Neural Male Voice{" "}
-              <strong className="text-text">Ryan</strong>.
+              <strong className="text-text">Ryan HD (Studio Male)</strong>.
             </div>
 
             <div className="flex justify-end">

@@ -85,6 +85,40 @@ fn is_name_token(token: &str, custom_name: &str, with_greeting: bool) -> bool {
 /// Detects the wake word (default `"hey igris"`) in a raw STT transcript and extracts
 /// any trailing spoken command (e.g. `"Hey Igris, what time is it?"` -> `"what time is it"`).
 pub fn detect_wake_word(raw_transcript: &str, configured_wake_phrase: &str) -> WakeWordMatch {
+    detect_wake_word_inner(raw_transcript, configured_wake_phrase, true)
+}
+
+/// Strict wake-word detector used during active TTS playback for barge-in interruption:
+/// requires a multi-word greeting+name (`"Hey Igris"`) or the full configured wake phrase,
+/// ignoring bare standalone `"igris"` so Igris cannot self-interrupt while saying its own name.
+pub fn detect_wake_word_strict(raw_transcript: &str, configured_wake_phrase: &str) -> WakeWordMatch {
+    detect_wake_word_inner(raw_transcript, configured_wake_phrase, false)
+}
+
+/// Returns true when the trailing words after a barge-in wake word simply ask Igris to stop talking
+/// (e.g. `"Hey Igris, stop"` / `"Hey Igris, quiet"`).
+pub fn is_stop_only_command(cmd: &str) -> bool {
+    let norm = normalize_transcript(cmd);
+    matches!(
+        norm.as_str(),
+        "stop"
+            | "quiet"
+            | "be quiet"
+            | "shut up"
+            | "cancel"
+            | "silence"
+            | "never mind"
+            | "nevermind"
+            | "stop talking"
+            | "stop speaking"
+    )
+}
+
+fn detect_wake_word_inner(
+    raw_transcript: &str,
+    configured_wake_phrase: &str,
+    allow_bare_name: bool,
+) -> WakeWordMatch {
     let norm = normalize_transcript(raw_transcript);
     if norm.is_empty() {
         return WakeWordMatch {
@@ -130,15 +164,17 @@ pub fn detect_wake_word(raw_transcript: &str, configured_wake_phrase: &str) -> W
         }
     }
 
-    // 3) Standalone strict "igris" (only strict variants or edit distance <= 1, no "iris" false positives)
-    for (idx, &w) in words.iter().enumerate() {
-        if is_name_token(w, custom_name, false) {
-            let tail = words[idx + 1..].join(" ");
-            return WakeWordMatch {
-                triggered: true,
-                matched_phrase: Some(w.to_string()),
-                trailing_command: (!tail.is_empty()).then_some(tail),
-            };
+    // 3) Standalone strict "igris" (disabled during TTS barge-in)
+    if allow_bare_name {
+        for (idx, &w) in words.iter().enumerate() {
+            if is_name_token(w, custom_name, false) {
+                let tail = words[idx + 1..].join(" ");
+                return WakeWordMatch {
+                    triggered: true,
+                    matched_phrase: Some(w.to_string()),
+                    trailing_command: (!tail.is_empty()).then_some(tail),
+                };
+            }
         }
     }
 
@@ -176,5 +212,18 @@ mod tests {
         assert!(!detect_wake_word("[BLANK_AUDIO] (music)", "hey igris").triggered);
         assert!(!detect_wake_word("The iris flower is purple.", "hey igris").triggered);
         assert!(!detect_wake_word("I agree with that plan.", "hey igris").triggered);
+    }
+
+    #[test]
+    fn strict_wake_word_for_barge_in_ignores_bare_name_and_triggers_on_hey_igris() {
+        assert!(!detect_wake_word_strict("I am Igris, your assistant.", "hey igris").triggered);
+        let m = detect_wake_word_strict("Hey Igris, stop", "hey igris");
+        assert!(m.triggered);
+        assert_eq!(m.matched_phrase.as_deref(), Some("hey igris"));
+        assert!(is_stop_only_command(m.trailing_command.as_deref().unwrap()));
+
+        let ask = detect_wake_word_strict("Hey Igris what time is it", "hey igris");
+        assert!(ask.triggered);
+        assert!(!is_stop_only_command(ask.trailing_command.as_deref().unwrap()));
     }
 }

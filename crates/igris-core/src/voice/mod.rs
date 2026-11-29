@@ -7,7 +7,7 @@ pub mod wakeword;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub const DEFAULT_TTS_VOICE: &str = "en_US-ryan-medium";
+pub const DEFAULT_TTS_VOICE: &str = "en_US-ryan-high";
 
 fn default_wake_word() -> String {
     "hey igris".to_string()

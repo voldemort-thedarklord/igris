@@ -1,16 +1,19 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::AppResult;
-use crate::voice::audio::{start_mic_capture, MicCaptureHandle, VadDetector, VadOutcome};
+use crate::voice::audio::{frame_rms, start_mic_capture, MicCaptureHandle, VadDetector, VadOutcome};
 use crate::voice::stt::{load_local_whisper, SpeechRecognizer};
 use crate::voice::tts::play_wake_chime;
-use crate::voice::wakeword::detect_wake_word;
+use crate::voice::wakeword::{detect_wake_word, detect_wake_word_strict, is_stop_only_command};
 use crate::voice::{VoiceConfig, VoiceEvent, VoiceState};
 
 const WAKE_PROMPT: &str = "Hey Igris. Igris.";
+const BARGE_WINDOW_SAMPLES: usize = 35_200; // 2.2s @ 16kHz
+const BARGE_STEP_SAMPLES: usize = 11_200; // check every 0.7s during TTS
 
 enum VoiceCommand {
     StartWakeLoop(VoiceConfig),
@@ -18,16 +21,17 @@ enum VoiceCommand {
     StartManualListen(VoiceConfig),
     StopManualListen,
     UpdateConfig(VoiceConfig),
+    SetSpeaking(bool),
 }
 
 pub type VoiceEventSink = Arc<dyn Fn(VoiceEvent) + Send + Sync>;
 
-/// Manages background microphone capture, VAD, wake word spotting, and command STT
-/// on a dedicated worker thread (since `cpal::Stream` is `!Send` on some backends).
+/// Manages background microphone capture, VAD, wake word spotting, barge-in interruption,
+/// and command STT on a dedicated worker thread (since `cpal::Stream` is `!Send` on some backends).
 pub struct VoiceController {
     cmd_tx: Sender<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
-    muted_for_speech: Arc<AtomicBool>,
+    speaking: Arc<AtomicBool>,
 }
 
 impl VoiceController {
@@ -37,21 +41,21 @@ impl VoiceController {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(VoiceState::Disabled));
-        let muted = Arc::new(AtomicBool::new(false));
+        let speaking = Arc::new(AtomicBool::new(false));
 
         let state_c = state.clone();
-        let muted_c = muted.clone();
+        let speaking_c = speaking.clone();
         std::thread::Builder::new()
             .name("igris-voice".into())
             .spawn(move || {
-                run_voice_worker(cmd_rx, models_dir, state_c, muted_c, sink);
+                run_voice_worker(cmd_rx, models_dir, state_c, speaking_c, sink);
             })
             .expect("spawn voice worker thread");
 
         Self {
             cmd_tx,
             state,
-            muted_for_speech: muted,
+            speaking,
         }
     }
 
@@ -59,8 +63,13 @@ impl VoiceController {
         self.state.lock().map(|g| *g).unwrap_or(VoiceState::Error)
     }
 
+    pub fn set_speaking(&self, is_speaking: bool) {
+        self.speaking.store(is_speaking, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(VoiceCommand::SetSpeaking(is_speaking));
+    }
+
     pub fn set_muted_for_speech(&self, muted: bool) {
-        self.muted_for_speech.store(muted, Ordering::SeqCst);
+        self.set_speaking(muted);
     }
 
     pub fn start_wake_loop(&self, config: VoiceConfig) {
@@ -102,7 +111,7 @@ fn run_voice_worker(
     cmd_rx: Receiver<VoiceCommand>,
     models_dir: std::path::PathBuf,
     state_lock: Arc<Mutex<VoiceState>>,
-    muted: Arc<AtomicBool>,
+    speaking: Arc<AtomicBool>,
     sink: VoiceEventSink,
 ) {
     let mut cfg = VoiceConfig::default();
@@ -111,6 +120,8 @@ fn run_voice_worker(
     let mut mode = VoiceState::Disabled;
     let mut vad = VadDetector::new(cfg.vad_threshold, 700, 3500);
     let mut cmd_deadline: Option<Instant> = None;
+    let mut barge_buf: VecDeque<f32> = VecDeque::with_capacity(BARGE_WINDOW_SAMPLES);
+    let mut barge_since_check: usize = 0;
 
     let ensure_recognizer = |model_id: &str,
                              cache: &mut Option<(String, Arc<dyn SpeechRecognizer>)>|
@@ -254,15 +265,66 @@ fn run_voice_worker(
                         set_state(&state_lock, &sink, mode, None);
                     }
                 }
+                VoiceCommand::SetSpeaking(is_speaking) => {
+                    if is_speaking {
+                        barge_buf.clear();
+                        barge_since_check = 0;
+                        vad.reset();
+                        set_state(&state_lock, &sink, VoiceState::Speaking, None);
+                    } else if mode != VoiceState::ListeningCommand {
+                        barge_buf.clear();
+                        barge_since_check = 0;
+                        if cfg.wake_enabled {
+                            mode = VoiceState::ListeningWakeWord;
+                        } else {
+                            mode = VoiceState::Disabled;
+                        }
+                        set_state(&state_lock, &sink, mode, None);
+                    }
+                }
             }
         }
 
         if let Some((_, ref rx)) = mic {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(chunk) => {
-                    if muted.load(Ordering::SeqCst) {
+                    if speaking.load(Ordering::SeqCst) {
+                        // During TTS playback, keep listening strictly for `"Hey Igris"` barge-in
+                        // while resetting normal VAD so speaker playback never enters command capture.
                         vad.reset();
+                        for &s in &chunk {
+                            if barge_buf.len() >= BARGE_WINDOW_SAMPLES {
+                                barge_buf.pop_front();
+                            }
+                            barge_buf.push_back(s);
+                        }
+                        barge_since_check += chunk.len();
+                        if barge_since_check >= BARGE_STEP_SAMPLES && barge_buf.len() >= 9_600 {
+                            barge_since_check = 0;
+                            let window: Vec<f32> = barge_buf.iter().copied().collect();
+                            if frame_rms(&window) >= cfg.vad_threshold {
+                                if let Ok(rec) = ensure_recognizer(&cfg.whisper_model, &mut recognizer) {
+                                    if process_barge_in_window(
+                                        rec.as_ref(),
+                                        &window,
+                                        &cfg,
+                                        &mut vad,
+                                        &mut mode,
+                                        &mut cmd_deadline,
+                                        &state_lock,
+                                        &speaking,
+                                        &sink,
+                                    ) {
+                                        barge_buf.clear();
+                                    }
+                                }
+                            }
+                        }
                         continue;
+                    }
+                    if !barge_buf.is_empty() {
+                        barge_buf.clear();
+                        barge_since_check = 0;
                     }
                     let (outcome, maybe_seg) = vad.push_chunk(&chunk);
                     if outcome == VadOutcome::SegmentComplete {
@@ -410,6 +472,18 @@ fn run_voice_worker(
                             }
                         }
                         VoiceCommand::StopManualListen => {}
+                        VoiceCommand::SetSpeaking(is_speaking) => {
+                            set_state(
+                                &state_lock,
+                                &sink,
+                                if is_speaking {
+                                    VoiceState::Speaking
+                                } else {
+                                    mode
+                                },
+                                None,
+                            );
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -417,6 +491,74 @@ fn run_voice_worker(
             }
         }
     }
+}
+
+/// Checks an audio window captured during active TTS playback for a strict `"Hey Igris"`
+/// barge-in trigger, halting TTS immediately and capturing any follow-up command.
+#[allow(clippy::too_many_arguments)]
+pub fn process_barge_in_window(
+    rec: &dyn SpeechRecognizer,
+    window: &[f32],
+    cfg: &VoiceConfig,
+    vad: &mut VadDetector,
+    mode: &mut VoiceState,
+    cmd_deadline: &mut Option<Instant>,
+    state_lock: &Arc<Mutex<VoiceState>>,
+    speaking: &Arc<AtomicBool>,
+    sink: &VoiceEventSink,
+) -> bool {
+    let Ok(transcript) = rec.transcribe(window, Some(WAKE_PROMPT), true) else {
+        return false;
+    };
+    let m = detect_wake_word_strict(&transcript, &cfg.wake_word);
+    if !m.triggered {
+        return false;
+    }
+
+    speaking.store(false, Ordering::SeqCst);
+    sink(VoiceEvent {
+        kind: "barge_in_stop".into(),
+        state: VoiceState::ListeningCommand,
+        transcript: Some(transcript.clone()),
+        wake_phrase: m.matched_phrase.clone(),
+        message: None,
+        rms: None,
+    });
+    play_wake_chime();
+
+    if let Some(tail) = m.trailing_command {
+        if is_stop_only_command(&tail) {
+            vad.set_limits(cfg.vad_threshold, 700, 3500);
+            vad.reset();
+            *cmd_deadline = None;
+            *mode = VoiceState::ListeningWakeWord;
+            set_state(state_lock, sink, *mode, None);
+            return true;
+        }
+        if tail.split_whitespace().count() >= 2 {
+            sink(VoiceEvent {
+                kind: "command_transcribed".into(),
+                state: VoiceState::Thinking,
+                transcript: Some(tail),
+                wake_phrase: m.matched_phrase,
+                message: None,
+                rms: None,
+            });
+            vad.set_limits(cfg.vad_threshold, 700, 3500);
+            vad.reset();
+            *cmd_deadline = None;
+            *mode = VoiceState::ListeningWakeWord;
+            set_state(state_lock, sink, *mode, None);
+            return true;
+        }
+    }
+
+    vad.set_limits(cfg.vad_threshold, 1200, 15_000);
+    vad.reset();
+    *cmd_deadline = Some(Instant::now() + Duration::from_secs(16));
+    *mode = VoiceState::ListeningCommand;
+    set_state(state_lock, sink, *mode, None);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,5 +735,83 @@ mod tests {
             .iter()
             .any(|e| e.kind == "command_transcribed"
                 && e.transcript.as_deref() == Some("Create a meeting tomorrow at 3 PM")));
+    }
+
+    #[test]
+    fn barge_in_strict_wake_stops_tts_and_ignores_self_name() {
+        let rec = FakeRecognizer {
+            outputs: Mutex::new(VecDeque::from([
+                "I am Igris, your desktop assistant.".to_string(),
+                "Hey Igris".to_string(),
+                "Hey Igris, stop".to_string(),
+            ])),
+        };
+        let cfg = VoiceConfig::default();
+        let mut vad = VadDetector::new(0.015, 700, 3500);
+        let mut mode = VoiceState::ListeningWakeWord;
+        let mut deadline = None;
+        let state_lock = Arc::new(Mutex::new(mode));
+        let speaking = Arc::new(AtomicBool::new(true));
+        let events = Arc::new(Mutex::new(Vec::<VoiceEvent>::new()));
+        let events_c = events.clone();
+        let sink: VoiceEventSink = Arc::new(move |ev| {
+            events_c.lock().unwrap().push(ev);
+        });
+
+        // 1) Self-echo containing bare "Igris" must NOT interrupt TTS
+        assert!(!process_barge_in_window(
+            &rec,
+            &[0.1; 1600],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &speaking,
+            &sink,
+        ));
+        assert!(speaking.load(Ordering::SeqCst));
+
+        // 2) User saying "Hey Igris" stops TTS and enters ListeningCommand
+        assert!(process_barge_in_window(
+            &rec,
+            &[0.1; 1600],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &speaking,
+            &sink,
+        ));
+        assert!(!speaking.load(Ordering::SeqCst));
+        assert_eq!(mode, VoiceState::ListeningCommand);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "barge_in_stop"));
+
+        // 3) User saying "Hey Igris, stop" stops TTS and returns to wake mode without chat dispatch
+        events.lock().unwrap().clear();
+        speaking.store(true, Ordering::SeqCst);
+        assert!(process_barge_in_window(
+            &rec,
+            &[0.1; 1600],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &speaking,
+            &sink,
+        ));
+        assert!(!speaking.load(Ordering::SeqCst));
+        assert_eq!(mode, VoiceState::ListeningWakeWord);
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "command_transcribed"));
     }
 }

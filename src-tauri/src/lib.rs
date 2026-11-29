@@ -63,7 +63,30 @@ pub fn run() {
             let app_for_voice = app.handle().clone();
             let sink = Arc::new(move |ev: VoiceEvent| {
                 let _ = app_for_voice.emit("voice://event", &ev);
-                if ev.kind == "wake_word_detected" {
+                if ev.kind == "barge_in_stop" {
+                    // Synchronously halt TTS on the caller thread for minimal latency
+                    app_for_voice.state::<state::AppState>().tts.stop();
+                    tracing::info!(
+                        phrase = ?ev.wake_phrase,
+                        transcript = ?ev.transcript,
+                        "Barge-in wake word detected: stopped TTS"
+                    );
+                    let app_bg = app_for_voice.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let show_win = match app_bg.state::<state::AppState>().require_db() {
+                            Ok(db) => tokio::task::spawn_blocking(move || {
+                                state::load_voice_config_sync(&db).show_window_on_wake
+                            })
+                            .await
+                            .unwrap_or(true),
+                            Err(_) => true,
+                        };
+                        if show_win {
+                            tray::show_main_window(&app_bg);
+                        }
+                    });
+                } else if ev.kind == "wake_word_detected" {
+                    app_for_voice.state::<state::AppState>().tts.stop();
                     let app_bg = app_for_voice.clone();
                     let phrase = ev.wake_phrase.clone();
                     let transcript = ev.transcript.clone();
@@ -154,14 +177,14 @@ pub fn run() {
                 db_path,
                 log_dir,
                 models_dir.clone(),
-                tts_dir,
+                tts_dir.clone(),
                 default_workspace_dir,
                 voice_ctrl.clone(),
                 log_guard,
             );
 
             // Auto-start background wake-word loop and configure selected voice
-            if let Ok(db) = state.require_db() {
+            let startup_tts_cfg = if let Ok(db) = state.require_db() {
                 let vcfg = state::load_voice_config_sync(&db);
                 state.tts.set_voice(&vcfg.tts_voice);
                 if vcfg.wake_enabled {
@@ -169,12 +192,61 @@ pub fn run() {
                         .into_iter()
                         .any(|m| m.id == vcfg.whisper_model && m.installed);
                     if installed {
-                        voice_ctrl.start_wake_loop(vcfg);
+                        voice_ctrl.start_wake_loop(vcfg.clone());
                     }
                 }
-            }
+                Some(vcfg)
+            } else {
+                None
+            };
 
             app.manage(state);
+
+            // Auto-install neural male Piper voice in background if TTS is enabled and missing
+            if let Some(vcfg) = startup_tts_cfg {
+                if vcfg.tts_enabled
+                    && !igris_core::voice::tts::tts_voice_catalog(&tts_dir)
+                        .iter()
+                        .any(|v| v.installed)
+                {
+                    let app_tts = app.handle().clone();
+                    let tts_dir_c = tts_dir.clone();
+                    let target_voice = if igris_core::voice::tts::tts_voice_catalog(&tts_dir)
+                        .iter()
+                        .any(|v| v.id == vcfg.tts_voice)
+                    {
+                        vcfg.tts_voice
+                    } else {
+                        igris_core::voice::DEFAULT_TTS_VOICE.to_string()
+                    };
+                    tauri::async_runtime::spawn(async move {
+                        tracing::info!(voice = %target_voice, "Auto-installing Piper neural male voice in background");
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        {
+                            let st = app_tts.state::<state::AppState>();
+                            *st.tts_download_cancel.lock().await = Some(tx);
+                        }
+                        let app_emit = app_tts.clone();
+                        let res = igris_core::voice::tts::download_tts_voice(
+                            &tts_dir_c,
+                            &target_voice,
+                            move |ev| {
+                                let _ = app_emit.emit("voice://tts-progress", ev);
+                            },
+                            rx,
+                        )
+                        .await;
+                        {
+                            let st = app_tts.state::<state::AppState>();
+                            *st.tts_download_cancel.lock().await = None;
+                        }
+                        match res {
+                            Ok(_) => tracing::info!(voice = %target_voice, "Piper neural male voice ready"),
+                            Err(err) => tracing::warn!(voice = %target_voice, error = %err.message, "Background Piper neural voice install skipped"),
+                        }
+                    });
+                }
+            }
 
             if let Err(err) = tray::setup_tray(app.handle()) {
                 tracing::warn!(error = %err, "Failed to initialize system tray icon");

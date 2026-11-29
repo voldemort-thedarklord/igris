@@ -6,6 +6,7 @@ interface VoiceBarProps {
   wakeWord: string;
   lastTranscript: string | null;
   message: string | null;
+  ttsInstallLabel?: string | null;
   onStopListening: () => void;
   onStopSpeaking: () => void;
   onToggleWake: () => void;
@@ -17,12 +18,13 @@ export function VoiceBar({
   wakeWord,
   lastTranscript,
   message,
+  ttsInstallLabel,
   onStopListening,
   onStopSpeaking,
   onToggleWake,
   onOpenVoiceSettings,
 }: VoiceBarProps) {
-  if (state === "Disabled") return null;
+  if (state === "Disabled" && !ttsInstallLabel) return null;
 
   const isListeningCmd = state === "ListeningCommand";
   const isSpeaking = state === "Speaking";
@@ -30,6 +32,8 @@ export function VoiceBar({
 
   const label = (() => {
     switch (state) {
+      case "Disabled":
+        return ttsInstallLabel ?? "";
       case "ListeningWakeWord":
         return `Listening in background for "${wakeWord}"`;
       case "ListeningCommand":
@@ -39,7 +43,7 @@ export function VoiceBar({
       case "Thinking":
         return "Igris is thinking...";
       case "Speaking":
-        return "Speaking reply...";
+        return `Speaking reply... (say "${wakeWord}" to interrupt)`;
       case "NeedsModel":
         return "Local Whisper speech model required for voice.";
       case "Error":
@@ -76,6 +80,11 @@ export function VoiceBar({
           />
         )}
         <span className="truncate font-medium text-text">{label}</span>
+        {ttsInstallLabel && state !== "Disabled" && (
+          <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-accent">
+            {ttsInstallLabel}
+          </span>
+        )}
         {lastTranscript && !isError && (
           <span className="truncate text-[11px] text-muted">
             “{lastTranscript}”
@@ -110,7 +119,7 @@ export function VoiceBar({
           >
             Voice setup
           </button>
-        ) : (
+        ) : state !== "Disabled" ? (
           <button
             type="button"
             onClick={onToggleWake}
@@ -118,7 +127,7 @@ export function VoiceBar({
           >
             <MicOff className="h-3 w-3" /> Mute wake
           </button>
-        )}
+        ) : null}
       </div>
     </div>
   );
