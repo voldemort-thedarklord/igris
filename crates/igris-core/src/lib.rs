@@ -4,6 +4,7 @@ pub mod chat_store;
 pub mod db;
 pub mod error;
 pub mod hardware;
+pub mod integrations;
 pub mod mail;
 pub mod memory;
 pub mod models_catalog;

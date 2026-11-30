@@ -4,6 +4,7 @@ import { Trash2 } from "lucide-react";
 import { api, isTauriRuntime, normalizeError } from "../../lib/api";
 import { ModelsSettings } from "./ModelsSettings";
 import { VoiceSettings } from "./VoiceSettings";
+import { IntegrationsSettings } from "./IntegrationsSettings";
 import type { AppInfo } from "../../bindings/AppInfo";
 import type { MemoryItem } from "../../bindings/MemoryItem";
 
@@ -79,6 +80,8 @@ export function SettingsView({ appInfo, onRefreshAppInfo }: SettingsViewProps) {
         />
 
         <VoiceSettings />
+
+        <IntegrationsSettings />
 
         <section className="rounded-2xl border border-border bg-surface p-5 space-y-4">
           <h2 className="text-sm font-medium text-text">Behavior &amp; Safety</h2>

@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod chat;
+pub mod integrations;
 pub mod mail;
 pub mod memory;
 pub mod projects;

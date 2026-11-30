@@ -46,9 +46,9 @@ pub trait ApprovalGate: Send + Sync {
 /// Determines whether a tool invocation must wait for explicit user approval.
 ///
 /// Safety invariants:
-/// - `send_mail` ALWAYS requires approval.
+/// - `send_mail` and `os_delete_path` ALWAYS require approval.
 /// - `ReadOnly` tools run without prompts.
-/// - Once untrusted content (e.g. email bodies) has entered the turn (`tainted == true`),
+/// - Once untrusted content (e.g. email bodies, webpages) has entered the turn (`tainted == true`),
 ///   ALL side-effecting tools require approval regardless of `auto_approve_low`.
 pub fn requires_approval(
     tool_name: &str,
@@ -56,7 +56,7 @@ pub fn requires_approval(
     auto_approve_low: bool,
     tainted: bool,
 ) -> bool {
-    if tool_name == "send_mail" {
+    if tool_name == "send_mail" || tool_name == "os_delete_path" {
         return true;
     }
     match risk {
@@ -102,7 +102,8 @@ mod tests {
 
         assert!(requires_approval("delete_event", ToolRisk::HighSideEffect, true, false));
         assert!(requires_approval("send_mail", ToolRisk::HighSideEffect, true, false));
-        // Even if send_mail were passed as LowSideEffect, it is hard-coded always-approval
+        // Even if send_mail or os_delete_path were passed as LowSideEffect, they always require approval
         assert!(requires_approval("send_mail", ToolRisk::LowSideEffect, true, false));
+        assert!(requires_approval("os_delete_path", ToolRisk::LowSideEffect, true, false));
     }
 }

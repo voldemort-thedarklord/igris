@@ -31,6 +31,10 @@ import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
 import type { WhisperModelInfo } from "../bindings/WhisperModelInfo";
 import type { TtsVoiceInfo } from "../bindings/TtsVoiceInfo";
 import type { ActiveVoiceDownloads } from "../bindings/ActiveVoiceDownloads";
+import type { IntegrationSettings } from "../bindings/IntegrationSettings";
+import type { DetectedApp } from "../bindings/DetectedApp";
+import type { CustomAppInput } from "../bindings/CustomAppInput";
+import type { SpotifyStatus } from "../bindings/SpotifyStatus";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -190,4 +194,29 @@ export const api = {
   listTtsVoices: () => invoke<TtsVoiceInfo[]>("list_tts_voices"),
   downloadTtsVoice: (voiceId: string) => invoke<void>("download_tts_voice", { voiceId }),
   cancelTtsDownload: () => invoke<void>("cancel_tts_download"),
+
+  // OS File System, Browser, Spotify & Third-Party Apps / Editors
+  getIntegrationSettings: () => invoke<IntegrationSettings>("get_integration_settings"),
+  setIntegrationSettings: (config: IntegrationSettings) =>
+    invoke<IntegrationSettings>("set_integration_settings", { config }),
+  listConnectedApps: () => invoke<DetectedApp[]>("list_connected_apps"),
+  saveCustomApp: (input: CustomAppInput) => invoke<DetectedApp>("save_custom_app", { input }),
+  deleteCustomApp: (id: string) => invoke<void>("delete_custom_app", { id }),
+  launchConnectedApp: (appQuery: string, targetPath?: string) =>
+    invoke<DetectedApp>("launch_connected_app", {
+      appQuery,
+      targetPath: targetPath ?? null,
+    }),
+  openBrowserUrl: (url: string, browser?: string) =>
+    invoke<string>("open_browser_url", { url, browser: browser ?? null }),
+  getSpotifyStatus: () => invoke<SpotifyStatus>("get_spotify_status"),
+  connectSpotify: (clientId: string) =>
+    invoke<SpotifyStatus>("connect_spotify", { clientId }),
+  disconnectSpotify: () => invoke<void>("disconnect_spotify"),
+  controlSpotify: (action: string, query?: string, volume?: number) =>
+    invoke<unknown>("control_spotify", {
+      action,
+      query: query ?? null,
+      volume: volume ?? null,
+    }),
 };

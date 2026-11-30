@@ -362,6 +362,17 @@ pub fn run() {
             commands::voice::list_tts_voices,
             commands::voice::download_tts_voice,
             commands::voice::cancel_tts_download,
+            commands::integrations::get_integration_settings,
+            commands::integrations::set_integration_settings,
+            commands::integrations::list_connected_apps,
+            commands::integrations::save_custom_app,
+            commands::integrations::delete_custom_app,
+            commands::integrations::launch_connected_app,
+            commands::integrations::open_browser_url,
+            commands::integrations::get_spotify_status,
+            commands::integrations::connect_spotify,
+            commands::integrations::disconnect_spotify,
+            commands::integrations::control_spotify,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Igris");

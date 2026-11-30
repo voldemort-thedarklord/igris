@@ -136,6 +136,7 @@ impl AppState {
         register_calendar_tools(&mut reg);
         register_mail_tools(&mut reg);
         register_project_tools(&mut reg, self.proc_mgr.clone(), self.preview_mgr.clone());
+        igris_core::integrations::register_integration_tools(&mut reg);
         reg
     }
 }

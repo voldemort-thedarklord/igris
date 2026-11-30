@@ -8,7 +8,7 @@ use ts_rs::TS;
 use crate::agent::approval::{
     requires_approval, ApprovalDecision, ApprovalGate, ApprovalRequest, ToolRisk,
 };
-use crate::agent::prompt::build_system_prompt;
+use crate::agent::prompt::build_system_prompt_with_apps;
 use crate::agent::tool_parse::parse_text_tool_calls;
 use crate::agent::tools::{ToolContext, ToolRegistry};
 use crate::chat_store::{
@@ -16,6 +16,7 @@ use crate::chat_store::{
     update_conversation_title, StoredToolCall,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::integrations::apps::list_all_apps;
 use crate::mail::store::list_mail_contacts;
 use crate::memory::search_relevant_memories;
 use crate::ollama::client::{AssistantTurn, OllamaClient};
@@ -132,7 +133,7 @@ where
     let conv_id = conversation_id.to_string();
     let user_msg_owned = user_text.to_string();
 
-    let (memories, contacts, history, auto_approve_low) = tokio::task::spawn_blocking(move || {
+    let (memories, contacts, apps_summary, history, auto_approve_low) = tokio::task::spawn_blocking(move || {
         let convs = list_conversations(&db)?;
         if let Some(conv) = convs.into_iter().find(|c| c.id == conv_id) {
             if conv.title == "New Chat" {
@@ -144,14 +145,32 @@ where
         append_message(&db, &conv_id, "user", &user_msg_owned, None, None)?;
         let memories = search_relevant_memories(&db, &user_msg_owned, 5)?;
         let contacts = list_mail_contacts(&db, None).unwrap_or_default();
+        let apps = list_all_apps(&db);
+        let apps_summary = if apps.is_empty() {
+            None
+        } else {
+            Some(
+                apps.iter()
+                    .take(25)
+                    .map(|a| format!("- {} [{}] (id: {})", a.name, a.category, a.id))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
         let history = list_messages(&db, &conv_id)?;
         let auto_approve_low = get_setting_bool(&db, "auto_approve_low_risk", false)?;
-        Ok::<_, AppError>((memories, contacts, history, auto_approve_low))
+        Ok::<_, AppError>((memories, contacts, apps_summary, history, auto_approve_low))
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
 
-    let system_prompt = build_system_prompt(Local::now(), &memories, &contacts, voice_mode);
+    let system_prompt = build_system_prompt_with_apps(
+        Local::now(),
+        &memories,
+        &contacts,
+        apps_summary.as_deref(),
+        voice_mode,
+    );
     let mut ollama_messages = Vec::with_capacity(HISTORY_LIMIT + 2);
     ollama_messages.push(OllamaChatMessage {
         role: "system".to_string(),
