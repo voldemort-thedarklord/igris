@@ -56,6 +56,19 @@ if [ -n "${REAL_LIBCLANG:-}" ] && [ -e "$REAL_LIBCLANG" ]; then
   ln -sf "$REAL_LIBCLANG" "$LIBDIR/libclang.so"
 fi
 
+# Ensure ayatana-appindicator3-0.1.pc is available for `tauri build` tray/appindicator lookup
+APPIND_PC="$LIBDIR/pkgconfig/ayatana-appindicator3-0.1.pc"
+if [ ! -f "$APPIND_PC" ]; then
+  mkdir -p "$DEVSYS/debs"
+  (
+    cd "$DEVSYS/debs"
+    apt-get download libayatana-appindicator3-dev
+    dpkg-deb -x libayatana-appindicator3-dev_*.deb "$ROOT"
+  )
+  sed -i "s|^prefix=/usr|prefix=$ROOT/usr|g" "$APPIND_PC"
+  sed -i '/^Requires:/d' "$APPIND_PC"
+fi
+
 export PKG_CONFIG_PATH="$ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$ROOT/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 export LIBRARY_PATH="$ROOT/usr/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}"
 export CPATH="$ROOT/usr/include:${CPATH:-}"
