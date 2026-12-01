@@ -243,8 +243,12 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
             id: "spotify",
             name: "Spotify",
             category: "media",
-            bins: &["spotify"],
-            win_paths: &[r"%AppData%\Spotify\Spotify.exe"],
+            bins: &["spotify", "com.spotify.Client"],
+            win_paths: &[
+                r"%AppData%\Spotify\Spotify.exe",
+                r"%LocalAppData%\Microsoft\WindowsApps\Spotify.exe",
+                r"%LocalAppData%\Spotify\Spotify.exe",
+            ],
             mac_app: "/Applications/Spotify.app/Contents/MacOS/Spotify",
         },
         AppSpec {
@@ -310,7 +314,18 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
             };
             mac_p.or_else(|| find_executable_in_path(spec.bins))
         } else {
-            find_executable_in_path(spec.bins)
+            let mut found = find_executable_in_path(spec.bins);
+            if found.is_none() && spec.id == "spotify" {
+                let mut extra: Vec<PathBuf> = vec![
+                    PathBuf::from("/snap/bin/spotify"),
+                    PathBuf::from("/var/lib/flatpak/exports/bin/com.spotify.Client"),
+                ];
+                if let Some(home) = dirs::home_dir() {
+                    extra.push(home.join(".local/share/flatpak/exports/bin/com.spotify.Client"));
+                }
+                found = extra.into_iter().find(|p| p.is_file());
+            }
+            found
         };
 
         if let Some(path) = exe {

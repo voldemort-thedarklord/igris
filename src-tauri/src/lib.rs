@@ -370,8 +370,6 @@ pub fn run() {
             commands::integrations::launch_connected_app,
             commands::integrations::open_browser_url,
             commands::integrations::get_spotify_status,
-            commands::integrations::connect_spotify,
-            commands::integrations::disconnect_spotify,
             commands::integrations::control_spotify,
         ])
         .build(tauri::generate_context!())

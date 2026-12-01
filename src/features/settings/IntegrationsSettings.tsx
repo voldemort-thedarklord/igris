@@ -5,14 +5,13 @@ import {
   ExternalLink,
   FolderOpen,
   Globe,
-  Link2,
   Music,
   Play,
   Plus,
   RefreshCw,
+  SkipBack,
   SkipForward,
   Trash2,
-  Unlink,
 } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { DarkSelect } from "../../components/DarkSelect";
@@ -20,13 +19,11 @@ import type { DetectedApp } from "../../bindings/DetectedApp";
 import type { IntegrationSettings } from "../../bindings/IntegrationSettings";
 import type { SpotifyStatus } from "../../bindings/SpotifyStatus";
 
-const SPOTIFY_REDIRECT_URI = "http://127.0.0.1:43821/callback";
-
 export function IntegrationsSettings() {
   const [settings, setSettings] = useState<IntegrationSettings | null>(null);
   const [apps, setApps] = useState<DetectedApp[]>([]);
   const [spotify, setSpotify] = useState<SpotifyStatus | null>(null);
-  const [clientIdDraft, setClientIdDraft] = useState("");
+  const [spotifyQuery, setSpotifyQuery] = useState("");
   const [testUrl, setTestUrl] = useState("https://github.com");
 
   const [newAppName, setNewAppName] = useState("");
@@ -36,7 +33,6 @@ export function IntegrationsSettings() {
   const [newAppExe, setNewAppExe] = useState("");
   const [newAppArgs, setNewAppArgs] = useState("");
 
-  const [busySpotify, setBusySpotify] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -48,7 +44,6 @@ export function IntegrationsSettings() {
         api.getSpotifyStatus().catch(() => null),
       ]);
       setSettings(cfg);
-      setClientIdDraft(cfg.spotify_client_id ?? "");
       setApps(appList);
       setSpotify(sp);
     } catch (err) {
@@ -85,44 +80,23 @@ export function IntegrationsSettings() {
     }
   };
 
-  const handleConnectSpotify = async () => {
-    setError(null);
-    setNotice(null);
-    setBusySpotify(true);
-    try {
-      const st = await api.connectSpotify(clientIdDraft.trim());
-      setSpotify(st);
-      setNotice("Spotify Web API connected cleanly.");
-      await loadAll();
-    } catch (err) {
-      setError(normalizeError(err).message);
-    } finally {
-      setBusySpotify(false);
-    }
-  };
-
-  const handleDisconnectSpotify = async () => {
+  const handleSpotifyAction = async (action: string, query?: string) => {
     setError(null);
     setNotice(null);
     try {
-      await api.disconnectSpotify();
-      const st = await api.getSpotifyStatus().catch(() => null);
-      setSpotify(st);
-      setNotice("Spotify Web API disconnected (local desktop control still works).");
-    } catch (err) {
-      setError(normalizeError(err).message);
-    }
-  };
-
-  const handleSpotifyAction = async (action: string) => {
-    setError(null);
-    try {
-      await api.controlSpotify(action);
+      await api.controlSpotify(action, query);
       const st = await api.getSpotifyStatus().catch(() => null);
       if (st) setSpotify(st);
     } catch (err) {
       setError(normalizeError(err).message);
     }
+  };
+
+  const handleSpotifyPlayQuery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!spotifyQuery.trim()) return;
+    await handleSpotifyAction("play_query", spotifyQuery.trim());
+    setNotice(`Sent "${spotifyQuery.trim()}" to the Spotify desktop app.`);
   };
 
   const handleAddCustomApp = async (e: React.FormEvent) => {
@@ -284,18 +258,36 @@ export function IntegrationsSettings() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Music className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="font-medium text-text">Spotify</span>
-            {spotify?.web_api_connected ? (
+            <span className="font-medium text-text">Spotify Desktop App</span>
+            {spotify?.app_running ? (
               <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
-                Web API Connected{spotify.account_name ? ` · ${spotify.account_name}` : ""}
+                {spotify.is_playing ? "Playing" : "Running"}
+              </span>
+            ) : spotify?.app_installed ? (
+              <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-text">
+                Installed · Not running
               </span>
             ) : (
               <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-muted">
-                Local Desktop Mode{spotify?.local_app_installed ? " (Spotify installed)" : ""}
+                Not detected (add custom path below if installed elsewhere)
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleSpotifyAction("open")}
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-text hover:bg-surface-2"
+            >
+              <ExternalLink className="h-3 w-3" /> Open Spotify
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSpotifyAction("previous")}
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-text hover:bg-surface-2"
+            >
+              <SkipBack className="h-3 w-3" /> Previous
+            </button>
             <button
               type="button"
               onClick={() => void handleSpotifyAction("toggle")}
@@ -313,54 +305,49 @@ export function IntegrationsSettings() {
           </div>
         </div>
 
+        {spotify?.executable && (
+          <div className="truncate text-[10px] text-muted">Detected app: {spotify.executable}</div>
+        )}
+
         {spotify?.track && (
           <div className="rounded-xl border border-border bg-surface-2 px-3 py-2 text-[11px] text-muted">
             {spotify.is_playing ? "Playing" : "Paused"}:{" "}
             <span className="font-medium text-text">{spotify.track}</span>
             {spotify.artist ? ` — ${spotify.artist}` : ""}
+            {spotify.album ? ` (${spotify.album})` : ""}
+            {typeof spotify.volume === "number" ? ` · Vol ${spotify.volume}%` : ""}
           </div>
         )}
 
-        <div className="space-y-2 rounded-xl border border-border bg-surface-2/60 p-3">
+        <form
+          onSubmit={(e) => void handleSpotifyPlayQuery(e)}
+          className="space-y-2 rounded-xl border border-border bg-surface-2/60 p-3"
+        >
           <div className="text-[11px] text-muted">
-            Basic Play/Pause/Next/Search works out of the box with the desktop Spotify app. For full
-            Spotify Web API control (play specific songs by name, queue tracks, playlists, volume),
-            create an app at{" "}
-            <span className="text-text">developer.spotify.com</span> with Redirect URI{" "}
-            <code className="rounded bg-bg px-1.5 py-0.5 text-[10px] text-accent">
-              {SPOTIFY_REDIRECT_URI}
-            </code>{" "}
-            and paste its Client ID below:
+            Igris controls your installed Spotify desktop app directly — no developer account or
+            Client ID needed. Enter a song/artist search,{" "}
+            <code className="rounded bg-bg px-1 py-0.5 text-[10px] text-text">spotify:</code> URI,
+            or{" "}
+            <code className="rounded bg-bg px-1 py-0.5 text-[10px] text-text">open.spotify.com</code>{" "}
+            link:
           </div>
           <div className="flex flex-wrap gap-2">
             <input
               type="text"
-              value={clientIdDraft}
-              onChange={(e) => setClientIdDraft(e.target.value)}
-              placeholder="Spotify App Client ID"
-              className="flex-1 min-w-[200px] rounded-xl border border-border bg-bg px-3 py-1.5 text-text"
+              value={spotifyQuery}
+              onChange={(e) => setSpotifyQuery(e.target.value)}
+              placeholder="e.g. Blinding Lights The Weeknd, or https://open.spotify.com/track/..."
+              className="flex-1 min-w-[220px] rounded-xl border border-border bg-bg px-3 py-1.5 text-text"
             />
-            {spotify?.web_api_connected ? (
-              <button
-                type="button"
-                onClick={() => void handleDisconnectSpotify()}
-                className="inline-flex items-center gap-1 rounded-xl border border-border px-3 py-1.5 text-red-300 hover:bg-red-500/10"
-              >
-                <Unlink className="h-3.5 w-3.5" /> Disconnect
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={busySpotify || !clientIdDraft.trim()}
-                onClick={() => void handleConnectSpotify()}
-                className="inline-flex items-center gap-1 rounded-xl bg-accent px-3 py-1.5 font-medium text-bg hover:opacity-90 disabled:opacity-50"
-              >
-                <Link2 className="h-3.5 w-3.5" />{" "}
-                {busySpotify ? "Waiting for browser login..." : "Connect Spotify"}
-              </button>
-            )}
+            <button
+              type="submit"
+              disabled={!spotifyQuery.trim()}
+              className="inline-flex items-center gap-1 rounded-xl bg-accent px-3 py-1.5 font-medium text-bg hover:opacity-90 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" /> Play / Search in App
+            </button>
           </div>
-        </div>
+        </form>
       </div>
 
       {/* 4. Code Editors & Third-Party Apps */}

@@ -5,8 +5,7 @@ use igris_core::integrations::apps::{
 };
 use igris_core::integrations::browser::open_url_in_browser;
 use igris_core::integrations::spotify::{
-    control_spotify as core_control_spotify, disconnect_spotify as core_disconnect_spotify,
-    get_spotify_status as core_get_spotify_status, start_spotify_oauth_pkce,
+    control_spotify as core_control_spotify, get_spotify_status as core_get_spotify_status,
 };
 use igris_core::integrations::{
     load_integration_settings, save_integration_settings, CustomAppInput, DetectedApp,
@@ -99,32 +98,7 @@ pub async fn open_browser_url(
 #[tauri::command]
 pub async fn get_spotify_status(state: State<'_, AppState>) -> Result<SpotifyStatus, AppError> {
     let db = state.require_db()?;
-    let (status, _) = core_get_spotify_status(&db, state.secrets.as_ref(), false).await?;
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn connect_spotify(
-    state: State<'_, AppState>,
-    client_id: String,
-) -> Result<SpotifyStatus, AppError> {
-    let db = state.require_db()?;
-    let db_c = db.clone();
-    let cid = client_id.trim().to_string();
-    tokio::task::spawn_blocking(move || {
-        let mut cfg = load_integration_settings(&db_c);
-        cfg.spotify_client_id = cid;
-        save_integration_settings(&db_c, &cfg)
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))??;
-
-    start_spotify_oauth_pkce(&db, state.secrets.as_ref(), &client_id).await
-}
-
-#[tauri::command]
-pub async fn disconnect_spotify(state: State<'_, AppState>) -> Result<(), AppError> {
-    core_disconnect_spotify(state.secrets.as_ref())
+    core_get_spotify_status(&db).await
 }
 
 #[tauri::command]
@@ -135,12 +109,5 @@ pub async fn control_spotify(
     volume: Option<u8>,
 ) -> Result<Value, AppError> {
     let db = state.require_db()?;
-    core_control_spotify(
-        &db,
-        state.secrets.as_ref(),
-        &action,
-        query.as_deref(),
-        volume,
-    )
-    .await
+    core_control_spotify(&db, &action, query.as_deref(), volume).await
 }

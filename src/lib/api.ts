@@ -210,9 +210,6 @@ export const api = {
   openBrowserUrl: (url: string, browser?: string) =>
     invoke<string>("open_browser_url", { url, browser: browser ?? null }),
   getSpotifyStatus: () => invoke<SpotifyStatus>("get_spotify_status"),
-  connectSpotify: (clientId: string) =>
-    invoke<SpotifyStatus>("connect_spotify", { clientId }),
-  disconnectSpotify: () => invoke<void>("disconnect_spotify"),
   controlSpotify: (action: string, query?: string, volume?: number) =>
     invoke<unknown>("control_spotify", {
       action,

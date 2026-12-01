@@ -1,270 +1,121 @@
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::agent::approval::ToolRisk;
 use crate::agent::tools::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use crate::db::Database;
-use crate::error::{AppError, AppResult, ErrorKind};
+use crate::error::{AppError, AppResult};
+use crate::integrations::apps::{detect_installed_apps, list_all_apps, spawn_detached};
+use crate::integrations::SpotifyStatus;
 
-fn spotify_auth_err(message: impl Into<String>) -> AppError {
-    AppError::new(ErrorKind::PermissionDenied, message)
-}
-use crate::integrations::apps::{detect_installed_apps, spawn_detached};
-use crate::integrations::browser::open_url_in_browser;
-use crate::integrations::{load_integration_settings, SpotifyStatus};
-use crate::secrets::{SecretStore, KEYRING_SERVICE};
-
-pub const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
-const SPOTIFY_CALLBACK_BIND: &str = "127.0.0.1:43821";
-const SPOTIFY_SECRET_USER: &str = "spotify-tokens";
-const SPOTIFY_SCOPES: &str =
-    "user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-read-private";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SpotifyTokens {
-    client_id: String,
-    access_token: String,
-    refresh_token: String,
-    expires_at: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyUriTarget {
+    pub uri: String,
+    pub is_direct_item: bool,
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Generates a `(code_verifier, code_challenge)` pair for OAuth 2.0 PKCE (`S256`).
-pub fn generate_pkce_pair() -> (String, String) {
-    let mut raw = [0u8; 48];
-    rand::thread_rng().fill_bytes(&mut raw);
-    let verifier = URL_SAFE_NO_PAD.encode(raw);
-    let digest = Sha256::digest(verifier.as_bytes());
-    let challenge = URL_SAFE_NO_PAD.encode(digest);
-    (verifier, challenge)
-}
-
-pub fn build_spotify_authorize_url(client_id: &str, code_challenge: &str, state: &str) -> String {
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    ser.append_pair("response_type", "code")
-        .append_pair("client_id", client_id.trim())
-        .append_pair("scope", SPOTIFY_SCOPES)
-        .append_pair("redirect_uri", SPOTIFY_REDIRECT_URI)
-        .append_pair("state", state)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("code_challenge", code_challenge);
-    format!("https://accounts.spotify.com/authorize?{}", ser.finish())
-}
-
-fn load_tokens(secrets: &dyn SecretStore) -> AppResult<Option<SpotifyTokens>> {
-    match secrets.get_secret(KEYRING_SERVICE, SPOTIFY_SECRET_USER)? {
-        Some(raw) => Ok(serde_json::from_str::<SpotifyTokens>(&raw).ok()),
-        None => Ok(None),
-    }
-}
-
-fn save_tokens(secrets: &dyn SecretStore, tokens: &SpotifyTokens) -> AppResult<()> {
-    let serialized = serde_json::to_string(tokens)?;
-    secrets.set_secret(KEYRING_SERVICE, SPOTIFY_SECRET_USER, &serialized)
-}
-
-pub fn disconnect_spotify(secrets: &dyn SecretStore) -> AppResult<()> {
-    secrets.delete_secret(KEYRING_SERVICE, SPOTIFY_SECRET_USER)
-}
-
-fn is_spotify_installed() -> bool {
-    detect_installed_apps().iter().any(|a| a.id == "spotify")
-}
-
-async fn get_valid_access_token(secrets: &dyn SecretStore) -> AppResult<Option<String>> {
-    let Some(mut tokens) = load_tokens(secrets)? else {
-        return Ok(None);
-    };
-    if tokens.expires_at > now_epoch_secs().saturating_add(60) {
-        return Ok(Some(tokens.access_token));
+/// Finds the installed Spotify desktop executable from custom apps, standard installs, or Snap/Flatpak.
+pub fn find_installed_spotify_executable(db: Option<&Database>) -> Option<String> {
+    if let Some(db_ref) = db {
+        if let Some(app) = list_all_apps(db_ref)
+            .into_iter()
+            .find(|a| a.id == "spotify" || a.name.eq_ignore_ascii_case("spotify"))
+        {
+            return Some(app.executable);
+        }
+    } else if let Some(app) = detect_installed_apps()
+        .into_iter()
+        .find(|a| a.id == "spotify")
+    {
+        return Some(app.executable);
     }
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| AppError::network(e.to_string()))?;
-
-    let mut form = HashMap::new();
-    form.insert("grant_type", "refresh_token");
-    form.insert("refresh_token", tokens.refresh_token.as_str());
-    form.insert("client_id", tokens.client_id.as_str());
-
-    let resp = http
-        .post("https://accounts.spotify.com/api/token")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| AppError::network(format!("Failed to refresh Spotify token: {e}")))?;
-
-    if !resp.status().is_success() {
-        let msg = resp.text().await.unwrap_or_default();
-        return Err(spotify_auth_err(format!(
-            "Spotify token refresh failed: {msg}. Reconnect Spotify in Settings -> Integrations."
-        )));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use std::path::PathBuf;
+        let mut extra = vec![
+            PathBuf::from("/snap/bin/spotify"),
+            PathBuf::from("/var/lib/flatpak/exports/bin/com.spotify.Client"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            extra.push(home.join(".local/share/flatpak/exports/bin/com.spotify.Client"));
+        }
+        if let Some(path) = extra.into_iter().find(|p| p.is_file()) {
+            return Some(path.to_string_lossy().to_string());
+        }
     }
 
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::network(format!("Invalid Spotify token JSON: {e}")))?;
-    let access = json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| spotify_auth_err("Spotify refresh response missing access_token."))?
-        .to_string();
-    let expires_in = json
-        .get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3600);
-    if let Some(new_refresh) = json.get("refresh_token").and_then(|v| v.as_str()) {
-        tokens.refresh_token = new_refresh.to_string();
-    }
-    tokens.access_token = access.clone();
-    tokens.expires_at = now_epoch_secs().saturating_add(expires_in);
-    save_tokens(secrets, &tokens)?;
-    Ok(Some(access))
+    None
 }
 
-/// Runs Spotify OAuth 2.0 PKCE flow using a local `127.0.0.1:43821/callback` HTTP listener.
-pub async fn start_spotify_oauth_pkce(
-    db: &Database,
-    secrets: &dyn SecretStore,
-    client_id_raw: &str,
-) -> AppResult<SpotifyStatus> {
-    let client_id = client_id_raw.trim().to_string();
-    if client_id.is_empty() {
+/// RFC 3986 percent-encoding using `%20` for spaces (Spotify desktop treats `+` as a literal plus).
+pub fn percent_encode_spotify_search(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for byte in query.as_bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Converts a song/artist search query, `spotify:` URI, or `open.spotify.com` URL into a desktop URI.
+pub fn build_spotify_desktop_uri(raw: &str) -> AppResult<SpotifyUriTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(AppError::validation(
-            "Enter your Spotify App Client ID (from developer.spotify.com) first.",
+            "Provide a song, artist, playlist, Spotify URI, or Spotify link.",
         ));
     }
 
-    let (verifier, challenge) = generate_pkce_pair();
-    let state = uuid::Uuid::new_v4().to_string();
-    let auth_url = build_spotify_authorize_url(&client_id, &challenge, &state);
-    let browser_pref = load_integration_settings(db).preferred_browser;
-
-    let server = tiny_http::Server::http(SPOTIFY_CALLBACK_BIND).map_err(|e| {
-        AppError::io(format!(
-            "Could not start Spotify callback listener on {SPOTIFY_CALLBACK_BIND}: {e}"
-        ))
-    })?;
-
-    open_url_in_browser(&auth_url, &browser_pref, false, false)?;
-
-    let expected_state = state.clone();
-    let code = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let req = server
-            .recv_timeout(Duration::from_secs(180))
-            .map_err(|e| AppError::io(format!("Spotify callback listener error: {e}")))?
-            .ok_or_else(|| {
-                spotify_auth_err("Timed out waiting for Spotify authorization in the browser.")
-            })?;
-
-        let raw_path = req.url().to_string();
-        let parsed = url::Url::parse(&format!("http://127.0.0.1{raw_path}"))
-            .map_err(|e| spotify_auth_err(format!("Invalid callback URL: {e}")))?;
-        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-
-        if let Some(err) = params.get("error") {
-            let _ = req.respond(tiny_http::Response::from_string(
-                "Spotify authorization was cancelled or denied. You may close this tab.",
-            ));
-            return Err(spotify_auth_err(format!("Spotify authorization denied: {err}")));
-        }
-
-        if params.get("state").map(|s| s.as_str()) != Some(expected_state.as_str()) {
-            let _ = req.respond(tiny_http::Response::from_string(
-                "Invalid OAuth state parameter. You may close this tab.",
-            ));
-            return Err(spotify_auth_err("Spotify OAuth state verification failed."));
-        }
-
-        let code = params.get("code").cloned().ok_or_else(|| {
-            spotify_auth_err("Spotify callback did not include an authorization code.")
-        })?;
-
-        let html = "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:2rem'><h2>Spotify Connected to Igris</h2><p>You can close this browser tab and return to Igris.</p></body></html>";
-        let resp = tiny_http::Response::from_string(html).with_header(
-            tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
-        );
-        let _ = req.respond(resp);
-        Ok(code)
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))??;
-
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| AppError::network(e.to_string()))?;
-
-    let mut form = HashMap::new();
-    form.insert("grant_type", "authorization_code");
-    form.insert("code", code.as_str());
-    form.insert("redirect_uri", SPOTIFY_REDIRECT_URI);
-    form.insert("client_id", client_id.as_str());
-    form.insert("code_verifier", verifier.as_str());
-
-    let token_resp = http
-        .post("https://accounts.spotify.com/api/token")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| AppError::network(format!("Failed to exchange Spotify token: {e}")))?;
-
-    if !token_resp.status().is_success() {
-        let body = token_resp.text().await.unwrap_or_default();
-        return Err(spotify_auth_err(format!(
-            "Spotify token exchange failed: {body}"
-        )));
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("spotify:") {
+        let orig_rest = &trimmed["spotify:".len()..];
+        let uri = format!("spotify:{orig_rest}");
+        let is_direct_item = !rest.starts_with("search:");
+        return Ok(SpotifyUriTarget { uri, is_direct_item });
     }
 
-    let token_json: Value = token_resp
-        .json()
-        .await
-        .map_err(|e| AppError::network(e.to_string()))?;
-    let access_token = token_json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| spotify_auth_err("Spotify response missing access_token."))?
-        .to_string();
-    let refresh_token = token_json
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| spotify_auth_err("Spotify response missing refresh_token."))?
-        .to_string();
-    let expires_in = token_json
-        .get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3600);
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+                if host == "open.spotify.com" || host == "play.spotify.com" {
+                    let mut segs: Vec<&str> = parsed
+                        .path_segments()
+                        .map(|s| s.filter(|p| !p.is_empty()).collect())
+                        .unwrap_or_default();
+                    if segs.first().is_some_and(|s| s.starts_with("intl-")) {
+                        segs.remove(0);
+                    }
+                    if segs.len() >= 2 {
+                        let kind = segs[0].to_ascii_lowercase();
+                        let id = segs[1];
+                        if matches!(
+                            kind.as_str(),
+                            "track" | "album" | "playlist" | "artist" | "episode" | "show"
+                        ) && !id.is_empty()
+                        {
+                            return Ok(SpotifyUriTarget {
+                                uri: format!("spotify:{kind}:{id}"),
+                                is_direct_item: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    save_tokens(
-        secrets,
-        &SpotifyTokens {
-            client_id,
-            access_token,
-            refresh_token,
-            expires_at: now_epoch_secs().saturating_add(expires_in),
-        },
-    )?;
-
-    let (status, _) = get_spotify_status(db, secrets, false).await?;
-    Ok(status)
+    Ok(SpotifyUriTarget {
+        uri: format!("spotify:search:{}", percent_encode_spotify_search(trimmed)),
+        is_direct_item: false,
+    })
 }
 
 /// Parses `gdbus call ... org.freedesktop.DBus.Properties.Get ... Metadata` output.
@@ -286,8 +137,82 @@ pub fn parse_mpris_metadata(raw: &str) -> (Option<String>, Option<String>, Optio
     (title, artist, album)
 }
 
-fn local_spotify_status() -> SpotifyStatus {
-    let installed = is_spotify_installed();
+/// Parses `gdbus` MPRIS Volume property (`(<0.75>,)` or `(0.75,)`) into a `0..=100` percentage.
+pub fn parse_mpris_volume(raw: &str) -> Option<u8> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_digit() || c == '.' || c == '-' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let token = cleaned.split_whitespace().next()?;
+    let val: f64 = token.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some((val.clamp(0.0, 1.0) * 100.0).round() as u8)
+}
+
+/// Parses Windows Spotify `MainWindowTitle` (`"Artist - Track"` vs idle `"Spotify Free"`).
+pub fn parse_windows_spotify_title(title: &str) -> (Option<String>, Option<String>, bool) {
+    let trimmed = title.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Spotify")
+        || trimmed.eq_ignore_ascii_case("Spotify Free")
+        || trimmed.eq_ignore_ascii_case("Spotify Premium")
+    {
+        return (None, None, false);
+    }
+    if let Some((artist, track)) = trimmed.split_once(" - ") {
+        (
+            Some(artist.trim().to_string()),
+            Some(track.trim().to_string()),
+            true,
+        )
+    } else {
+        (None, Some(trimmed.to_string()), true)
+    }
+}
+
+/// Parses macOS `osascript` output: `"running||playing||Track||Artist||Album||75"`.
+pub fn parse_macos_spotify_state(
+    raw: &str,
+) -> (
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u8>,
+) {
+    let parts: Vec<&str> = raw.trim().split("||").collect();
+    let app_running = parts.first().is_some_and(|s| s.trim() == "running");
+    if !app_running {
+        return (false, false, None, None, None, None);
+    }
+    let is_playing = parts.get(1).is_some_and(|s| s.trim() == "playing");
+    let non_empty = |idx: usize| -> Option<String> {
+        parts
+            .get(idx)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let track = non_empty(2);
+    let artist = non_empty(3);
+    let album = non_empty(4);
+    let volume = parts
+        .get(5)
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v.min(100));
+    (true, is_playing, track, artist, album, volume)
+}
+
+fn local_spotify_status(db: Option<&Database>) -> SpotifyStatus {
+    let executable = find_installed_spotify_executable(db);
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -306,42 +231,69 @@ fn local_spotify_status() -> SpotifyStatus {
                 "PlaybackStatus",
             ])
             .output();
+        let state_ok = state_out.as_ref().is_ok_and(|o| o.status.success());
         let is_playing = state_out
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Playing"))
-            .unwrap_or(false);
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("Playing"));
 
-        let meta_out = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.mpris.MediaPlayer2.spotify",
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                "Metadata",
-            ])
-            .output();
-        let (track, artist, album) = meta_out
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_mpris_metadata(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or((None, None, None));
+        let (track, artist, album, volume) = if state_ok {
+            let meta_out = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.mpris.MediaPlayer2.spotify",
+                    "--object-path",
+                    "/org/mpris/MediaPlayer2",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.mpris.MediaPlayer2.Player",
+                    "Metadata",
+                ])
+                .output();
+            let (t, a, al) = meta_out
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_mpris_metadata(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or((None, None, None));
+
+            let vol_out = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.mpris.MediaPlayer2.spotify",
+                    "--object-path",
+                    "/org/mpris/MediaPlayer2",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.mpris.MediaPlayer2.Player",
+                    "Volume",
+                ])
+                .output();
+            let vol = vol_out
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_mpris_volume(&String::from_utf8_lossy(&o.stdout)));
+            (t, a, al, vol)
+        } else {
+            (None, None, None, None)
+        };
+
+        let app_running = state_ok;
+        let app_installed = executable.is_some() || app_running;
 
         return SpotifyStatus {
-            web_api_connected: false,
-            local_app_installed: installed,
-            account_name: None,
+            app_installed,
+            app_running,
+            executable,
             is_playing,
             track,
             artist,
             album,
-            device: Some("Local Desktop (MPRIS)".to_string()),
-            mode: "local_desktop".to_string(),
+            volume,
+            platform: "linux_mpris".to_string(),
         };
     }
 
@@ -353,89 +305,142 @@ fn local_spotify_status() -> SpotifyStatus {
         cmd.args([
             "-NoProfile",
             "-Command",
-            "(Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object -First 1).MainWindowTitle",
+            "$p = Get-Process Spotify -ErrorAction SilentlyContinue; if ($p) { $t = ($p | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 1).MainWindowTitle; \"RUNNING||$t\" } else { 'STOPPED' }",
         ])
         .creation_flags(0x08000000);
-        let title = cmd
+        let raw = cmd
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
+            .unwrap_or_default();
 
-        let (artist, track, is_playing) = match title.as_deref() {
-            Some(t) if t != "Spotify" && t != "Spotify Free" && t != "Spotify Premium" => {
-                if let Some((a, tr)) = t.split_once(" - ") {
-                    (Some(a.to_string()), Some(tr.to_string()), true)
-                } else {
-                    (None, Some(t.to_string()), true)
-                }
-            }
-            _ => (None, None, false),
+        let (app_running, artist, track, is_playing) = if let Some(title) = raw.strip_prefix("RUNNING||") {
+            let (a, tr, playing) = parse_windows_spotify_title(title);
+            (true, a, tr, playing)
+        } else if raw == "RUNNING" {
+            (true, None, None, false)
+        } else {
+            (false, None, None, false)
         };
+        let app_installed = executable.is_some() || app_running;
+
         return SpotifyStatus {
-            web_api_connected: false,
-            local_app_installed: installed,
-            account_name: None,
+            app_installed,
+            app_running,
+            executable,
             is_playing,
             track,
             artist,
             album: None,
-            device: Some("Local Desktop (Windows)".to_string()),
-            mode: "local_desktop".to_string(),
+            volume: None,
+            platform: "windows_desktop".to_string(),
         };
     }
 
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let state = Command::new("osascript")
-            .args([
-                "-e",
-                "if application \"Spotify\" is running then tell application \"Spotify\" to return (player state as string) & \"||\" & (name of current track) & \"||\" & (artist of current track)",
-            ])
+        let script = "if application \"Spotify\" is running then\n\
+            tell application \"Spotify\"\n\
+                try\n\
+                    set tName to name of current track\n\
+                    set tArtist to artist of current track\n\
+                    set tAlbum to album of current track\n\
+                on error\n\
+                    set tName to \"\"\n\
+                    set tArtist to \"\"\n\
+                    set tAlbum to \"\"\n\
+                end try\n\
+                return \"running||\" & (player state as string) & \"||\" & tName & \"||\" & tArtist & \"||\" & tAlbum & \"||\" & (sound volume as string)\n\
+            end tell\n\
+        else\n\
+            return \"stopped\"\n\
+        end if";
+        let raw = Command::new("osascript")
+            .args(["-e", script])
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let parts: Vec<&str> = state.split("||").collect();
-        let is_playing = parts.first().is_some_and(|s| *s == "playing");
+        let (app_running, is_playing, track, artist, album, volume) =
+            parse_macos_spotify_state(&raw);
+        let app_installed = executable.is_some() || app_running;
         return SpotifyStatus {
-            web_api_connected: false,
-            local_app_installed: installed,
-            account_name: None,
+            app_installed,
+            app_running,
+            executable,
             is_playing,
-            track: parts.get(1).map(|s| (*s).to_string()).filter(|s| !s.is_empty()),
-            artist: parts.get(2).map(|s| (*s).to_string()).filter(|s| !s.is_empty()),
-            album: None,
-            device: Some("Local Desktop (macOS)".to_string()),
-            mode: "local_desktop".to_string(),
+            track,
+            artist,
+            album,
+            volume,
+            platform: "macos_applescript".to_string(),
         };
     }
 }
 
-fn launch_local_spotify(uri_or_empty: Option<&str>) -> AppResult<()> {
+fn launch_local_spotify(db: Option<&Database>, uri_or_empty: Option<&str>) -> AppResult<()> {
+    let exe = find_installed_spotify_executable(db);
+
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Some(uri) = uri_or_empty {
-            return spawn_detached("xdg-open", &[uri.to_string()]);
+            if spawn_detached("xdg-open", &[uri.to_string()]).is_ok() {
+                return Ok(());
+            }
+            if let Some(ref path) = exe {
+                return spawn_detached(path, &[uri.to_string()]);
+            }
+            return Err(AppError::not_found(
+                "Could not open Spotify URI via xdg-open and no Spotify desktop app was found.",
+            ));
         }
-        if let Some(app) = detect_installed_apps().into_iter().find(|a| a.id == "spotify") {
-            return spawn_detached(&app.executable, &[]);
+        if let Some(ref path) = exe {
+            return spawn_detached(path, &[]);
         }
         return spawn_detached("xdg-open", &["spotify:".to_string()]);
     }
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
         if let Some(uri) = uri_or_empty {
-            return spawn_detached("cmd", &["/C".into(), "start".into(), "".into(), uri.to_string()]);
+            let escaped = uri.replace('\'', "''");
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                &format!("Start-Process '{escaped}'"),
+            ])
+            .creation_flags(0x08000000);
+            let out = cmd
+                .output()
+                .map_err(|e| AppError::io(format!("Failed to launch Spotify URI: {e}")))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(AppError::io(format!("Failed to open Spotify URI '{uri}': {err}")));
+            }
+            return Ok(());
         }
-        if let Some(app) = detect_installed_apps().into_iter().find(|a| a.id == "spotify") {
-            return spawn_detached(&app.executable, &[]);
+        if let Some(ref path) = exe {
+            return spawn_detached(path, &[]);
         }
-        return spawn_detached("cmd", &["/C".into(), "start".into(), "".into(), "spotify:".into()]);
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "Start-Process 'spotify:'"])
+            .creation_flags(0x08000000);
+        let out = cmd
+            .output()
+            .map_err(|e| AppError::io(format!("Failed to launch Spotify: {e}")))?;
+        if !out.status.success() {
+            return Err(AppError::not_found(
+                "Spotify desktop app was not found on this machine.",
+            ));
+        }
+        return Ok(());
     }
 
     #[cfg(target_os = "macos")]
@@ -443,31 +448,189 @@ fn launch_local_spotify(uri_or_empty: Option<&str>) -> AppResult<()> {
         if let Some(uri) = uri_or_empty {
             return spawn_detached("open", &[uri.to_string()]);
         }
+        if let Some(ref path) = exe {
+            return spawn_detached(path, &[]);
+        }
         return spawn_detached("open", &["-a".into(), "Spotify".into()]);
     }
 }
 
-fn local_spotify_control(action: &str, query: Option<&str>) -> AppResult<Value> {
+fn local_spotify_control(
+    db: Option<&Database>,
+    action: &str,
+    query: Option<&str>,
+    volume: Option<u8>,
+) -> AppResult<Value> {
     if action == "open" {
-        launch_local_spotify(None)?;
-        return Ok(json!({ "ok": true, "mode": "local_desktop", "action": "open" }));
+        launch_local_spotify(db, None)?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "local_desktop",
+            "action": "open",
+        }));
     }
 
     if action == "play_query" {
         let q = query
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::validation("Provide 'query' for play_query."))?;
-        let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-        let uri = format!("spotify:search:{encoded}");
-        launch_local_spotify(Some(&uri))?;
+            .ok_or_else(|| {
+                AppError::validation(
+                    "Provide 'query' (song, artist, album, Spotify URI, or open.spotify.com link).",
+                )
+            })?;
+        let target = build_spotify_desktop_uri(q)?;
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            use std::process::Command;
+            if target.is_direct_item {
+                let out = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.mpris.MediaPlayer2.spotify",
+                        "--object-path",
+                        "/org/mpris/MediaPlayer2",
+                        "--method",
+                        "org.mpris.MediaPlayer2.Player.OpenUri",
+                        &target.uri,
+                    ])
+                    .output();
+                if out.is_ok_and(|o| o.status.success()) {
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "local_desktop",
+                        "action": "play_query",
+                        "query": q,
+                        "uri": target.uri,
+                        "direct_play": true,
+                    }));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            if target.is_direct_item {
+                let escaped = target.uri.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!("tell application \"Spotify\" to play track \"{escaped}\"");
+                let out = Command::new("osascript").args(["-e", &script]).output();
+                if out.is_ok_and(|o| o.status.success()) {
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "local_desktop",
+                        "action": "play_query",
+                        "query": q,
+                        "uri": target.uri,
+                        "direct_play": true,
+                    }));
+                }
+            }
+        }
+
+        launch_local_spotify(db, Some(&target.uri))?;
         return Ok(json!({
             "ok": true,
             "mode": "local_desktop",
             "action": "play_query",
-            "uri": uri,
-            "note": "Opened Spotify search in desktop app (connect Spotify OAuth in Settings -> Integrations for direct instant playback)."
+            "query": q,
+            "uri": target.uri,
+            "direct_play": target.is_direct_item,
         }));
+    }
+
+    if action == "volume" {
+        let pct = volume
+            .ok_or_else(|| AppError::validation("Provide 'volume' (0-100)."))?
+            .min(100);
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            use std::process::Command;
+            let vol_double = format!("<double {:.2}>", f64::from(pct) / 100.0);
+            let out = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.mpris.MediaPlayer2.spotify",
+                    "--object-path",
+                    "/org/mpris/MediaPlayer2",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.mpris.MediaPlayer2.Player",
+                    "Volume",
+                    &vol_double,
+                ])
+                .output()
+                .map_err(|e| AppError::io(format!("Failed to set Spotify MPRIS volume: {e}")))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(AppError::not_found(format!(
+                    "Spotify desktop app is not running or rejected volume control ({err})."
+                )));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "volume",
+                "volume": pct,
+                "scope": "spotify_app",
+            }));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            let script = format!("tell application \"Spotify\" to set sound volume to {pct}");
+            let out = Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| AppError::io(format!("Failed to set macOS Spotify volume: {e}")))?;
+            if !out.status.success() {
+                return Err(AppError::io("macOS Spotify volume AppleScript failed."));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "volume",
+                "volume": pct,
+                "scope": "spotify_app",
+            }));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+            // Windows does not expose per-app Spotify volume via MPRIS/AppleScript; set system volume steps (2% each).
+            let up_steps = pct / 2;
+            let ps = format!(
+                "$sig='[DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, int dwFlags, int dwExtraInfo);'; \
+                 $t=Add-Type -MemberDefinition $sig -Name VolKey -Namespace Igris -PassThru; \
+                 for ($i=0; $i -lt 50; $i++) {{ $t::keybd_event(0xAE,0,0,0); $t::keybd_event(0xAE,0,2,0); }} \
+                 for ($i=0; $i -lt {up_steps}; $i++) {{ $t::keybd_event(0xAF,0,0,0); $t::keybd_event(0xAF,0,2,0); }}"
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", &ps])
+                .creation_flags(0x08000000);
+            let out = cmd
+                .output()
+                .map_err(|e| AppError::io(format!("Failed to set Windows volume: {e}")))?;
+            if !out.status.success() {
+                return Err(AppError::io("Windows volume key control failed."));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "volume",
+                "volume": pct,
+                "scope": "system_audio",
+            }));
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -481,7 +644,7 @@ fn local_spotify_control(action: &str, query: Option<&str>) -> AppResult<Value> 
             "previous" => "org.mpris.MediaPlayer2.Player.Previous",
             _ => {
                 return Err(AppError::validation(format!(
-                    "Action '{action}' requires Spotify Web API connection in Settings -> Integrations."
+                    "Unsupported Spotify desktop action '{action}'."
                 )));
             }
         };
@@ -501,54 +664,110 @@ fn local_spotify_control(action: &str, query: Option<&str>) -> AppResult<Value> 
 
         if !out.status.success() {
             if action == "play" || action == "toggle" {
-                launch_local_spotify(None)?;
+                launch_local_spotify(db, None)?;
                 return Ok(json!({
                     "ok": true,
                     "mode": "local_desktop",
                     "action": action,
-                    "launched": true
+                    "launched": true,
                 }));
             }
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(AppError::not_found(format!(
-                "Spotify is not currently running on this desktop ({err})."
+                "Spotify desktop app is not running ({err})."
             )));
         }
-        return Ok(json!({ "ok": true, "mode": "local_desktop", "action": action }));
+        return Ok(json!({
+            "ok": true,
+            "mode": "local_desktop",
+            "action": action,
+        }));
     }
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
-        let vk = match action {
-            "play" | "pause" | "toggle" => "0xB3", // VK_MEDIA_PLAY_PAUSE
-            "next" => "0xB0",                      // VK_MEDIA_NEXT_TRACK
-            "previous" => "0xB1",                  // VK_MEDIA_PREV_TRACK
+
+        let st = local_spotify_status(db);
+        if !st.app_running {
+            if action == "play" || action == "toggle" {
+                launch_local_spotify(db, None)?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "local_desktop",
+                    "action": action,
+                    "launched": true,
+                }));
+            }
+            return Err(AppError::not_found(
+                "Spotify desktop app is not running. Open Spotify first.",
+            ));
+        }
+        if action == "play" && st.is_playing {
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "play",
+                "already_playing": true,
+            }));
+        }
+        if action == "pause" && !st.is_playing {
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "pause",
+                "already_paused": true,
+            }));
+        }
+
+        let (app_cmd, vk) = match action {
+            "play" | "pause" | "toggle" => (14u32 << 16, "0xB3"), // APPCOMMAND_MEDIA_PLAY_PAUSE / VK_MEDIA_PLAY_PAUSE
+            "next" => (11u32 << 16, "0xB0"),                      // APPCOMMAND_MEDIA_NEXTTRACK / VK_MEDIA_NEXT_TRACK
+            "previous" => (12u32 << 16, "0xB1"),                  // APPCOMMAND_MEDIA_PREVIOUSTRACK / VK_MEDIA_PREV_TRACK
             _ => {
                 return Err(AppError::validation(format!(
-                    "Action '{action}' requires Spotify Web API connection in Settings -> Integrations."
+                    "Unsupported Spotify desktop action '{action}'."
                 )));
             }
         };
+
         let ps = format!(
-            "$sig='[DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, int dwFlags, int dwExtraInfo);'; $t=Add-Type -MemberDefinition $sig -Name MediaKey -Namespace Igris -PassThru; $t::keybd_event({vk}, 0, 0, 0); $t::keybd_event({vk}, 0, 2, 0)"
+            "$sig='[DllImport(\"user32.dll\")] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); [DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, int dwFlags, int dwExtraInfo);'; \
+             $t=Add-Type -MemberDefinition $sig -Name SpotifyCtl -Namespace Igris -PassThru; \
+             $hwnd=(Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne [IntPtr]::Zero }} | Select-Object -First 1).MainWindowHandle; \
+             if ($hwnd -and $hwnd -ne [IntPtr]::Zero) {{ $t::PostMessageW($hwnd, 0x0319, [IntPtr]::Zero, [IntPtr]{app_cmd}) | Out-Null }} \
+             else {{ $t::keybd_event({vk}, 0, 0, 0); $t::keybd_event({vk}, 0, 2, 0) }}"
         );
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-Command", &ps])
             .creation_flags(0x08000000);
         let out = cmd
             .output()
-            .map_err(|e| AppError::io(format!("Failed to send Windows media key: {e}")))?;
+            .map_err(|e| AppError::io(format!("Failed to control Windows Spotify: {e}")))?;
         if !out.status.success() {
-            return Err(AppError::io("Windows media key playback control failed."));
+            return Err(AppError::io("Windows Spotify playback control failed."));
         }
-        return Ok(json!({ "ok": true, "mode": "local_desktop", "action": action }));
+        return Ok(json!({
+            "ok": true,
+            "mode": "local_desktop",
+            "action": action,
+        }));
     }
 
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
+        let st = local_spotify_status(db);
+        if !st.app_running && (action == "play" || action == "toggle") {
+            launch_local_spotify(db, None)?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": action,
+                "launched": true,
+            }));
+        }
         let script = match action {
             "play" => "tell application \"Spotify\" to play",
             "pause" => "tell application \"Spotify\" to pause",
@@ -557,7 +776,7 @@ fn local_spotify_control(action: &str, query: Option<&str>) -> AppResult<Value> 
             "previous" => "tell application \"Spotify\" to previous track",
             _ => {
                 return Err(AppError::validation(format!(
-                    "Action '{action}' requires Spotify Web API connection in Settings -> Integrations."
+                    "Unsupported Spotify desktop action '{action}'."
                 )));
             }
         };
@@ -566,394 +785,54 @@ fn local_spotify_control(action: &str, query: Option<&str>) -> AppResult<Value> 
             .output()
             .map_err(|e| AppError::io(format!("Failed to control macOS Spotify: {e}")))?;
         if !out.status.success() {
-            return Err(AppError::io("macOS Spotify AppleScript failed."));
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(AppError::io(format!("macOS Spotify AppleScript failed: {err}")));
         }
-        Ok(json!({ "ok": true, "mode": "local_desktop", "action": action }))
+        Ok(json!({
+            "ok": true,
+            "mode": "local_desktop",
+            "action": action,
+        }))
     }
 }
 
-pub async fn get_spotify_status(
-    _db: &Database,
-    secrets: &dyn SecretStore,
-    include_playlists: bool,
-) -> AppResult<(SpotifyStatus, Option<Value>)> {
-    let installed = is_spotify_installed();
-    if let Some(token) = get_valid_access_token(secrets).await? {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| AppError::network(e.to_string()))?;
-
-        let me: Option<Value> = match http
-            .get("https://api.spotify.com/v1/me")
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r.json().await.ok(),
-            _ => None,
-        };
-        let account_name = me
-            .as_ref()
-            .and_then(|v| v.get("display_name").or_else(|| v.get("id")))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let player: Option<Value> = match http
-            .get("https://api.spotify.com/v1/me/player")
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => r.json().await.ok(),
-            _ => None,
-        };
-
-        let is_playing = player
-            .as_ref()
-            .and_then(|v| v.get("is_playing"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let item = player.as_ref().and_then(|v| v.get("item"));
-        let track = item
-            .and_then(|i| i.get("name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let album = item
-            .and_then(|i| i.get("album"))
-            .and_then(|a| a.get("name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let artist = item
-            .and_then(|i| i.get("artists"))
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty());
-        let device = player
-            .as_ref()
-            .and_then(|v| v.get("device"))
-            .and_then(|d| d.get("name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let playlists_val = if include_playlists {
-            if let Ok(r) = http
-                .get("https://api.spotify.com/v1/me/playlists?limit=20")
-                .bearer_auth(&token)
-                .send()
-                .await
-            {
-                if r.status().is_success() {
-                    r.json::<Value>().await.ok().map(|v| {
-                        let items: Vec<Value> = v
-                            .get("items")
-                            .and_then(|i| i.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .map(|p| {
-                                        json!({
-                                            "name": p.get("name"),
-                                            "uri": p.get("uri"),
-                                            "tracks": p.get("tracks").and_then(|t| t.get("total"))
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        json!(items)
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        return Ok((
-            SpotifyStatus {
-                web_api_connected: true,
-                local_app_installed: installed,
-                account_name,
-                is_playing,
-                track,
-                artist,
-                album,
-                device,
-                mode: "web_api".to_string(),
-            },
-            playlists_val,
-        ));
-    }
-
-    Ok((local_spotify_status(), None))
+pub async fn get_spotify_status(db: &Database) -> AppResult<SpotifyStatus> {
+    let db_c = db.clone();
+    tokio::task::spawn_blocking(move || local_spotify_status(Some(&db_c)))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))
 }
 
 pub fn validate_spotify_action(action: &str) -> AppResult<&'static str> {
     match action.trim().to_lowercase().as_str() {
+        "open" => Ok("open"),
         "play" => Ok("play"),
         "pause" => Ok("pause"),
         "toggle" => Ok("toggle"),
         "next" => Ok("next"),
         "previous" => Ok("previous"),
         "play_query" => Ok("play_query"),
-        "queue" => Ok("queue"),
         "volume" => Ok("volume"),
-        "open" => Ok("open"),
         other => Err(AppError::validation(format!(
-            "Unsupported Spotify action '{other}'. Allowed: play, pause, toggle, next, previous, play_query, queue, volume, open."
+            "Unsupported Spotify action '{other}'. Allowed: open, play, pause, toggle, next, previous, play_query, volume."
         ))),
     }
 }
 
 pub async fn control_spotify(
     db: &Database,
-    secrets: &dyn SecretStore,
     raw_action: &str,
     query: Option<&str>,
     volume: Option<u8>,
 ) -> AppResult<Value> {
     let action = validate_spotify_action(raw_action)?;
-    if action == "open" {
-        return local_spotify_control("open", None);
-    }
-
-    if let Some(token) = get_valid_access_token(secrets).await? {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| AppError::network(e.to_string()))?;
-
-        match action {
-            "play" => {
-                let r = http
-                    .put("https://api.spotify.com/v1/me/player/play")
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({ "ok": true, "mode": "web_api", "action": "play" }));
-                }
-                return local_spotify_control("play", None);
-            }
-            "pause" => {
-                let r = http
-                    .put("https://api.spotify.com/v1/me/player/pause")
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({ "ok": true, "mode": "web_api", "action": "pause" }));
-                }
-                return local_spotify_control("pause", None);
-            }
-            "toggle" => {
-                let (st, _) = get_spotify_status(db, secrets, false).await?;
-                let next_act = if st.is_playing { "pause" } else { "play" };
-                let ep = if next_act == "pause" {
-                    "https://api.spotify.com/v1/me/player/pause"
-                } else {
-                    "https://api.spotify.com/v1/me/player/play"
-                };
-                let r = http
-                    .put(ep)
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({ "ok": true, "mode": "web_api", "action": next_act }));
-                }
-                return local_spotify_control("toggle", None);
-            }
-            "next" => {
-                let r = http
-                    .post("https://api.spotify.com/v1/me/player/next")
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({ "ok": true, "mode": "web_api", "action": "next" }));
-                }
-                return local_spotify_control("next", None);
-            }
-            "previous" => {
-                let r = http
-                    .post("https://api.spotify.com/v1/me/player/previous")
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({ "ok": true, "mode": "web_api", "action": "previous" }));
-                }
-                return local_spotify_control("previous", None);
-            }
-            "volume" => {
-                let pct = volume
-                    .ok_or_else(|| AppError::validation("Provide 'volume' (0-100)."))?
-                    .min(100);
-                let url = format!("https://api.spotify.com/v1/me/player/volume?volume_percent={pct}");
-                let r = http
-                    .put(&url)
-                    .bearer_auth(&token)
-                    .body("{}")
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                if !r.status().is_success() && r.status() != reqwest::StatusCode::NO_CONTENT {
-                    let msg = r.text().await.unwrap_or_default();
-                    return Err(AppError::network(format!(
-                        "Spotify volume update failed: {msg}"
-                    )));
-                }
-                return Ok(json!({ "ok": true, "mode": "web_api", "action": "volume", "volume": pct }));
-            }
-            "play_query" | "queue" => {
-                let q = query
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AppError::validation("Provide 'query' (song, artist, or playlist name)."))?;
-                let search_url = {
-                    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-                    ser.append_pair("q", q)
-                        .append_pair("type", "track,playlist,album,artist")
-                        .append_pair("limit", "5");
-                    format!("https://api.spotify.com/v1/search?{}", ser.finish())
-                };
-                let sr = http
-                    .get(&search_url)
-                    .bearer_auth(&token)
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-                let sjson: Value = sr
-                    .json()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-
-                let track_match = sjson
-                    .get("tracks")
-                    .and_then(|t| t.get("items"))
-                    .and_then(|arr| arr.as_array())
-                    .and_then(|arr| arr.first())
-                    .cloned();
-                let context_uri = sjson
-                    .get("playlists")
-                    .and_then(|p| p.get("items"))
-                    .and_then(|arr| arr.as_array())
-                    .and_then(|arr| arr.first())
-                    .or_else(|| {
-                        sjson
-                            .get("albums")
-                            .and_then(|a| a.get("items"))
-                            .and_then(|arr| arr.as_array())
-                            .and_then(|arr| arr.first())
-                    })
-                    .and_then(|x| x.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string());
-
-                if action == "queue" {
-                    let uri = track_match
-                        .as_ref()
-                        .and_then(|t| t.get("uri"))
-                        .and_then(|u| u.as_str())
-                        .ok_or_else(|| AppError::not_found(format!("No track found for '{q}'.")))?;
-                    let qurl = {
-                        let mut qser = url::form_urlencoded::Serializer::new(String::new());
-                        qser.append_pair("uri", uri);
-                        format!("https://api.spotify.com/v1/me/player/queue?{}", qser.finish())
-                    };
-                    let r = http
-                        .post(&qurl)
-                        .bearer_auth(&token)
-                        .body("{}")
-                        .send()
-                        .await
-                        .map_err(|e| AppError::network(e.to_string()))?;
-                    if !r.status().is_success() && r.status() != reqwest::StatusCode::NO_CONTENT {
-                        let msg = r.text().await.unwrap_or_default();
-                        return Err(AppError::network(format!("Spotify queue failed: {msg}")));
-                    }
-                    return Ok(json!({
-                        "ok": true,
-                        "mode": "web_api",
-                        "action": "queue",
-                        "track": track_match.as_ref().and_then(|t| t.get("name")),
-                        "uri": uri,
-                    }));
-                }
-
-                let play_body = if let Some(uri) = track_match
-                    .as_ref()
-                    .and_then(|t| t.get("uri"))
-                    .and_then(|u| u.as_str())
-                {
-                    json!({ "uris": [uri] })
-                } else if let Some(ref ctx_uri) = context_uri {
-                    json!({ "context_uri": ctx_uri })
-                } else {
-                    return Err(AppError::not_found(format!(
-                        "No Spotify results found for '{q}'."
-                    )));
-                };
-
-                let r = http
-                    .put("https://api.spotify.com/v1/me/player/play")
-                    .bearer_auth(&token)
-                    .json(&play_body)
-                    .send()
-                    .await
-                    .map_err(|e| AppError::network(e.to_string()))?;
-
-                if r.status().is_success() || r.status() == reqwest::StatusCode::NO_CONTENT {
-                    return Ok(json!({
-                        "ok": true,
-                        "mode": "web_api",
-                        "action": "play_query",
-                        "query": q,
-                        "matched": track_match.as_ref().and_then(|t| t.get("name")),
-                    }));
-                }
-
-                // Fallback to desktop URI when no Spotify Connect device is active yet
-                if let Some(uri) = play_body
-                    .get("uris")
-                    .and_then(|u| u.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|s| s.as_str())
-                    .or(context_uri.as_deref())
-                {
-                    let _ = launch_local_spotify(Some(uri));
-                    return Ok(json!({
-                        "ok": true,
-                        "mode": "local_uri_fallback",
-                        "action": "play_query",
-                        "uri": uri,
-                    }));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    local_spotify_control(action, query)
+    let query_owned = query.map(|s| s.to_string());
+    let db_c = db.clone();
+    tokio::task::spawn_blocking(move || {
+        local_spotify_control(Some(&db_c), action, query_owned.as_deref(), volume)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
 }
 
 pub fn register_spotify_tools(registry: &mut ToolRegistry) {
@@ -969,33 +848,20 @@ impl AgentTool for SpotifyStatusTool {
         "spotify_status"
     }
     fn description(&self) -> &'static str {
-        "Check Spotify connection status, currently playing track/artist, and optionally list user playlists."
+        "Check installed Spotify desktop app status, whether it is running/playing, and the current track/artist."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
-            "properties": {
-                "include_playlists": { "type": "boolean", "description": "Include user playlists when Web API is connected" }
-            }
+            "properties": {}
         })
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
     }
-    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
-        let include_playlists = args
-            .get("include_playlists")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let (status, playlists) =
-            get_spotify_status(&ctx.db, ctx.secrets.as_ref(), include_playlists).await?;
-        Ok(ToolOutput::clean(
-            json!({
-                "status": status,
-                "playlists": playlists,
-            })
-            .to_string(),
-        ))
+    async fn execute(&self, ctx: &ToolContext, _args: Value) -> AppResult<ToolOutput> {
+        let status = get_spotify_status(&ctx.db).await?;
+        Ok(ToolOutput::clean(json!({ "status": status }).to_string()))
     }
 }
 
@@ -1007,7 +873,7 @@ impl AgentTool for SpotifyControlTool {
         "spotify_control"
     }
     fn description(&self) -> &'static str {
-        "Control Spotify playback (play, pause, toggle, next, previous, play_query, queue, volume, open)."
+        "Control the installed Spotify desktop app directly (open, play, pause, toggle, next, previous, play_query with a song/artist name or spotify:/open.spotify.com link, volume 0-100)."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1016,10 +882,16 @@ impl AgentTool for SpotifyControlTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["play", "pause", "toggle", "next", "previous", "play_query", "queue", "volume", "open"]
+                    "enum": ["open", "play", "pause", "toggle", "next", "previous", "play_query", "volume"]
                 },
-                "query": { "type": "string", "description": "Song, artist, or playlist query (for play_query / queue)" },
-                "volume": { "type": "integer", "description": "Volume 0-100 (for volume action)" }
+                "query": {
+                    "type": "string",
+                    "description": "Song/artist search text, spotify: URI, or open.spotify.com URL (for play_query)"
+                },
+                "volume": {
+                    "type": "integer",
+                    "description": "Volume 0-100 (for volume action)"
+                }
             }
         })
     }
@@ -1043,7 +915,7 @@ impl AgentTool for SpotifyControlTool {
             .get("volume")
             .and_then(|v| v.as_u64())
             .map(|n| n.min(100) as u8);
-        let res = control_spotify(&ctx.db, ctx.secrets.as_ref(), action, query, volume).await?;
+        let res = control_spotify(&ctx.db, action, query, volume).await?;
         Ok(ToolOutput::clean(res.to_string()))
     }
 }
@@ -1051,39 +923,111 @@ impl AgentTool for SpotifyControlTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrations::IntegrationSettings;
 
     #[test]
-    fn pkce_challenge_matches_sha256_s256() {
-        let (verifier, challenge) = generate_pkce_pair();
-        assert!(verifier.len() >= 43);
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        assert_eq!(challenge, expected);
-        assert!(!challenge.contains('='));
+    fn builds_spotify_desktop_uris_and_percent_encodes_search() {
+        assert_eq!(
+            build_spotify_desktop_uri("Blinding Lights").unwrap(),
+            SpotifyUriTarget {
+                uri: "spotify:search:Blinding%20Lights".to_string(),
+                is_direct_item: false,
+            }
+        );
+        assert_eq!(
+            build_spotify_desktop_uri("https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b?si=abc")
+                .unwrap(),
+            SpotifyUriTarget {
+                uri: "spotify:track:0VjIjW4GlUZAMYd2vXMi3b".to_string(),
+                is_direct_item: true,
+            }
+        );
+        assert_eq!(
+            build_spotify_desktop_uri(
+                "https://open.spotify.com/intl-en/playlist/37i9dQZF1DXcBWIGoYBM5M"
+            )
+            .unwrap(),
+            SpotifyUriTarget {
+                uri: "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".to_string(),
+                is_direct_item: true,
+            }
+        );
+        assert_eq!(
+            build_spotify_desktop_uri("spotify:album:4aawyAB9vmqN3uQ7FjRGTy").unwrap(),
+            SpotifyUriTarget {
+                uri: "spotify:album:4aawyAB9vmqN3uQ7FjRGTy".to_string(),
+                is_direct_item: true,
+            }
+        );
+        assert!(build_spotify_desktop_uri("   ").is_err());
     }
 
     #[test]
-    fn builds_spotify_authorize_url_with_pkce_and_redirect() {
-        let url = build_spotify_authorize_url("abc123client", "chal_xyz", "state_99");
-        assert!(url.starts_with("https://accounts.spotify.com/authorize?"));
-        assert!(url.contains("client_id=abc123client"));
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains("code_challenge=chal_xyz"));
-        assert!(url.contains("state=state_99"));
-        assert!(url.contains("127.0.0.1%3A43821%2Fcallback"));
-    }
-
-    #[test]
-    fn parses_mpris_metadata_dict() {
+    fn parses_mpris_metadata_and_volume() {
         let sample = r#"({'mpris:trackid': <'/com/spotify/track/1'>, 'xesam:album': <'Random Access Memories'>, 'xesam:artist': <['Daft Punk']>, 'xesam:title': <'Instant Crush'>},)"#;
         let (title, artist, album) = parse_mpris_metadata(sample);
         assert_eq!(title.as_deref(), Some("Instant Crush"));
         assert_eq!(artist.as_deref(), Some("Daft Punk"));
         assert_eq!(album.as_deref(), Some("Random Access Memories"));
+
+        assert_eq!(parse_mpris_volume("(<0.75>,)"), Some(75));
+        assert_eq!(parse_mpris_volume("(1.0,)"), Some(100));
+        assert_eq!(parse_mpris_volume("(<0.0>,)"), Some(0));
+    }
+
+    #[test]
+    fn parses_windows_and_macos_spotify_status() {
+        assert_eq!(
+            parse_windows_spotify_title("The Weeknd - Blinding Lights"),
+            (
+                Some("The Weeknd".to_string()),
+                Some("Blinding Lights".to_string()),
+                true
+            )
+        );
+        assert_eq!(parse_windows_spotify_title("Spotify Free"), (None, None, false));
+        assert_eq!(parse_windows_spotify_title("Spotify Premium"), (None, None, false));
+        assert_eq!(parse_windows_spotify_title(""), (None, None, false));
+
+        assert_eq!(
+            parse_macos_spotify_state(
+                "running||playing||Instant Crush||Daft Punk||Random Access Memories||68"
+            ),
+            (
+                true,
+                true,
+                Some("Instant Crush".to_string()),
+                Some("Daft Punk".to_string()),
+                Some("Random Access Memories".to_string()),
+                Some(68)
+            )
+        );
+        assert_eq!(
+            parse_macos_spotify_state("stopped"),
+            (false, false, None, None, None, None)
+        );
     }
 
     #[test]
     fn validates_spotify_actions() {
         assert_eq!(validate_spotify_action("Play_Query").unwrap(), "play_query");
+        assert_eq!(validate_spotify_action("open").unwrap(), "open");
+        assert_eq!(validate_spotify_action("volume").unwrap(), "volume");
+        assert!(validate_spotify_action("queue").is_err());
         assert!(validate_spotify_action("invalid_action").is_err());
+    }
+
+    #[test]
+    fn old_integration_settings_with_spotify_client_id_still_deserializes() {
+        let legacy_json = r#"{
+            "os_fs_access_enabled": true,
+            "preferred_browser": "chrome",
+            "default_code_editor": "vscode",
+            "spotify_client_id": "legacy_dev_client_id_123"
+        }"#;
+        let parsed: IntegrationSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.os_fs_access_enabled);
+        assert_eq!(parsed.preferred_browser, "chrome");
+        assert_eq!(parsed.default_code_editor, "vscode");
     }
 }

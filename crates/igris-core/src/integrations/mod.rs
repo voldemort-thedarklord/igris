@@ -34,8 +34,6 @@ pub struct IntegrationSettings {
     pub preferred_browser: String,
     #[serde(default = "default_editor")]
     pub default_code_editor: String,
-    #[serde(default)]
-    pub spotify_client_id: String,
 }
 
 impl Default for IntegrationSettings {
@@ -44,7 +42,6 @@ impl Default for IntegrationSettings {
             os_fs_access_enabled: true,
             preferred_browser: default_browser(),
             default_code_editor: default_editor(),
-            spotify_client_id: String::new(),
         }
     }
 }
@@ -73,15 +70,15 @@ pub struct CustomAppInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SpotifyStatus {
-    pub web_api_connected: bool,
-    pub local_app_installed: bool,
-    pub account_name: Option<String>,
+    pub app_installed: bool,
+    pub app_running: bool,
+    pub executable: Option<String>,
     pub is_playing: bool,
     pub track: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
-    pub device: Option<String>,
-    pub mode: String,
+    pub volume: Option<u8>,
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
