@@ -295,7 +295,7 @@ mod tests {
             updated_at: 1_795_900_000,
         };
 
-        let ics = export_events_to_ics(&[ev.clone()]);
+        let ics = export_events_to_ics(std::slice::from_ref(&ev));
         let parsed = parse_ics_events(&ics).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].uid.as_deref(), Some("uid-123"));

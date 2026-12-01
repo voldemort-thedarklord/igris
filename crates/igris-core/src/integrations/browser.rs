@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -242,13 +243,13 @@ pub fn build_search_url(query: &str, engine: &str) -> AppResult<String> {
 fn open_default_system_browser(url: &str) -> AppResult<()> {
     #[cfg(target_os = "windows")]
     {
+        let escaped = url.replace('\'', "''");
         spawn_detached(
-            "cmd",
+            "powershell",
             &[
-                "/C".to_string(),
-                "start".to_string(),
-                "".to_string(),
-                url.to_string(),
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                format!("Start-Process '{escaped}'"),
             ],
         )
     }
@@ -322,7 +323,8 @@ pub fn strip_html_to_text(html: &str) -> String {
         let open_pat = format!("<{tag}");
         let close_pat = format!("</{tag}>");
         loop {
-            let lower = cleaned.to_lowercase();
+            // Use ASCII lowercase so byte indices stay 1:1 with `cleaned`.
+            let lower = cleaned.to_ascii_lowercase();
             let Some(start) = lower.find(&open_pat) else {
                 break;
             };
@@ -1346,6 +1348,137 @@ impl AgentTool for SearchWebBrowserTool {
     }
 }
 
+pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_local_ipv4(v4),
+        IpAddr::V6(v6) => is_private_or_local_ipv6(v6),
+    }
+}
+
+fn is_private_or_local_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn is_private_or_local_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_private_or_local_ipv4(mapped);
+    }
+    let segs = v6.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
+    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+}
+
+/// Validates that a URL targets a public internet host (rejecting localhost/local/internal names & private IPs).
+pub fn validate_public_url_host(url: &Url) -> AppResult<()> {
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(AppError::validation(format!(
+                "Unsupported URL scheme '{other}'. Only public http and https URLs are allowed."
+            )));
+        }
+    }
+    let host = url
+        .host_str()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| AppError::validation("Webpage URL is missing a valid host."))?;
+
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata.google.internal"
+    {
+        return Err(AppError::new(
+            crate::error::ErrorKind::PermissionDenied,
+            format!("Blocked fetch to local or internal host '{host}'."),
+        ));
+    }
+
+    let stripped_ip = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = stripped_ip.parse::<IpAddr>() {
+        if is_private_or_local_ip(ip) {
+            return Err(AppError::new(
+                crate::error::ErrorKind::PermissionDenied,
+                format!("Blocked fetch to private or loopback IP '{ip}'."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_public_fetch_target(url: &Url) -> AppResult<()> {
+    validate_public_url_host(url)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::validation("Missing host in URL."))?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let resolved = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+        AppError::network(format!("Failed to resolve host '{host}': {e}"))
+    })?;
+    let mut saw_any = false;
+    for addr in resolved {
+        saw_any = true;
+        if is_private_or_local_ip(addr.ip()) {
+            return Err(AppError::new(
+                crate::error::ErrorKind::PermissionDenied,
+                format!(
+                    "Blocked fetch to private/loopback resolved IP '{}' for host '{host}'.",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(AppError::network(format!(
+            "Host '{host}' resolved to no addresses."
+        )));
+    }
+    Ok(())
+}
+
+/// Case-insensitively neutralizes opening and closing tags such as `<untrusted_webpage>` and `</untrusted_webpage>`.
+pub fn neutralize_tag_case_insensitive(input: &str, tag_name: &str) -> String {
+    let lower_tag = tag_name.to_ascii_lowercase();
+    let open_pat = format!("<{lower_tag}");
+    let close_pat = format!("</{lower_tag}>");
+
+    let mut out = input.to_string();
+    for pat in [&close_pat, &open_pat] {
+        let mut cursor = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[cursor..].find(pat) else {
+                break;
+            };
+            let idx = cursor + rel;
+            out.replace_range(idx..idx + 1, "&lt;");
+            cursor = idx + 4;
+        }
+    }
+    out
+}
+
+fn sanitize_xml_attr(val: &str) -> String {
+    val.chars()
+        .map(|c| match c {
+            '"' | '<' | '>' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
 struct FetchWebpageTool;
 
 #[async_trait]
@@ -1373,20 +1506,48 @@ impl AgentTool for FetchWebpageTool {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::validation("Missing 'url'"))?;
-        let url = normalize_website_url(raw)?;
+        let url_str = normalize_website_url(raw)?;
+        let mut current = Url::parse(&url_str)
+            .map_err(|e| AppError::validation(format!("Invalid URL '{url_str}': {e}")))?;
 
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("IgrisAssistant/0.1")
             .build()
             .map_err(|e| AppError::network(e.to_string()))?;
 
-        let resp = http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| AppError::network(format!("Failed to fetch webpage: {e}")))?;
+        const MAX_REDIRECTS: usize = 5;
+        let resp = {
+            let mut redirects = 0usize;
+            loop {
+                validate_public_fetch_target(&current).await?;
+                let resp = http
+                    .get(current.clone())
+                    .send()
+                    .await
+                    .map_err(|e| AppError::network(format!("Failed to fetch webpage: {e}")))?;
+                let status = resp.status();
+                if status.is_redirection() {
+                    if redirects >= MAX_REDIRECTS {
+                        return Err(AppError::network("Too many redirects while fetching webpage."));
+                    }
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| AppError::network("Redirect missing Location header."))?;
+                    current = current
+                        .join(loc)
+                        .map_err(|e| AppError::validation(format!("Invalid redirect URL: {e}")))?;
+                    redirects += 1;
+                    continue;
+                }
+                break resp;
+            }
+        };
+
         let status = resp.status();
         let final_url = resp.url().to_string();
         if !status.is_success() {
@@ -1421,10 +1582,10 @@ impl AgentTool for FetchWebpageTool {
             text.truncate(end);
             text.push_str("...");
         }
-        let safe_text = text.replace("</untrusted_webpage>", "&lt;/untrusted_webpage&gt;");
+        let safe_text = neutralize_tag_case_insensitive(&text, "untrusted_webpage");
+        let safe_url = sanitize_xml_attr(&final_url);
         let wrapped = format!(
-            "<untrusted_webpage url=\"{}\">\n{}\n</untrusted_webpage>",
-            final_url, safe_text
+            "<untrusted_webpage url=\"{safe_url}\">\n{safe_text}\n</untrusted_webpage>"
         );
         Ok(ToolOutput::tainted(wrapped))
     }
@@ -1601,6 +1762,43 @@ mod tests {
         assert_eq!(videos[0].video_id, "dQw4w9WgXcQ");
         assert_eq!(videos[0].channel, "Rick Astley");
         assert!(!videos[0].is_short);
+    }
+
+    #[tokio::test]
+    async fn blocks_private_loopback_and_metadata_urls_for_fetch_webpage() {
+        for bad in [
+            "http://127.0.0.1:8080/",
+            "http://localhost:11434/api/tags",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://[::1]:8000/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(
+                validate_public_url_host(&u).is_err(),
+                "expected SSRF block for {bad}"
+            );
+        }
+        let ok = Url::parse("https://example.com/article").unwrap();
+        assert!(validate_public_url_host(&ok).is_ok());
+    }
+
+    #[test]
+    fn strip_html_to_text_handles_unicode_case_expansion_without_panic() {
+        let html = "<p>İstanbul</p><SCRIPT>bad()</SCRIPT><div>World İ</div>";
+        assert_eq!(strip_html_to_text(html), "İstanbul World İ");
+    }
+
+    #[test]
+    fn neutralizes_mixed_case_untrusted_webpage_delimiters() {
+        let raw = "Hello </Untrusted_Webpage> <UNTRUSTED_WEBPAGE> world";
+        let safe = neutralize_tag_case_insensitive(raw, "untrusted_webpage");
+        assert!(!safe.to_ascii_lowercase().contains("</untrusted_webpage>"));
+        assert!(!safe.to_ascii_lowercase().contains("<untrusted_webpage>"));
+        assert!(safe.contains("&lt;/Untrusted_Webpage>"));
     }
 
     #[tokio::test]

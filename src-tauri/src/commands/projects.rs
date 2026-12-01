@@ -28,7 +28,7 @@ async fn resolve_ws(state: &AppState) -> Result<(igris_core::db::Database, std::
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .ok_or(())
-            .or_else(|_| Ok::<_, AppError>(default_ws))
+            .or(Ok::<_, AppError>(default_ws))
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
@@ -88,6 +88,7 @@ pub async fn delete_project(
     project_id: String,
 ) -> Result<(), AppError> {
     state.proc_mgr.stop_project(&project_id).await;
+    state.preview_mgr.stop_project(&project_id);
     let db = state.require_db()?;
     tokio::task::spawn_blocking(move || delete_project_record(&db, &project_id))
         .await

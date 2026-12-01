@@ -3,6 +3,14 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { Check, Copy } from "lucide-react";
+import { api } from "../lib/api";
+
+function isSafeHttpUrl(href?: string): href is string {
+  if (!href) return false;
+  const trimmed = href.trim();
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith("https://") || lower.startsWith("http://");
+}
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -55,6 +63,23 @@ export function Markdown({ content }: { content: string }) {
         rehypePlugins={[rehypeHighlight]}
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+          a: ({ href, children }) => {
+            if (!isSafeHttpUrl(href)) {
+              return <span className="text-muted underline decoration-dotted">{children}</span>;
+            }
+            return (
+              <a
+                href={href}
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void api.openBrowserUrl(href);
+                }}
+              >
+                {children}
+              </a>
+            );
+          },
         }}
       >
         {content}

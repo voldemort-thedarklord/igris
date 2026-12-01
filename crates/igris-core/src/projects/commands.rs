@@ -528,15 +528,18 @@ impl ProjectProcessManager {
     }
 
     pub async fn stop_project(&self, project_id: &str) {
-        if let Some(mut child) = self.running.lock().await.remove(project_id) {
+        let child_opt = self.running.lock().await.remove(project_id);
+        if let Some(mut child) = child_opt {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 
     pub async fn stop_all(&self) {
-        let mut map = self.running.lock().await;
-        for (_, mut child) in map.drain() {
+        let drained: Vec<Child> = self.running.lock().await.drain().map(|(_, c)| c).collect();
+        for mut child in drained {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 

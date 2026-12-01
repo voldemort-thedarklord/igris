@@ -82,6 +82,29 @@ pub fn resolve_sandboxed(root: &Path, rel: &str) -> AppResult<PathBuf> {
     let mut candidate = canon_root.clone();
     for part in &clean_parts {
         candidate.push(part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !candidate.exists() {
+                        return Err(AppError::new(
+                            ErrorKind::PermissionDenied,
+                            "Dangling symlink inside workspace sandbox blocked.",
+                        ));
+                    }
+                    let canon_link = std::fs::canonicalize(&candidate)?;
+                    if !canon_link.starts_with(&canon_root) {
+                        return Err(AppError::new(
+                            ErrorKind::PermissionDenied,
+                            "Symlink escape outside workspace sandbox blocked.",
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Prefix does not exist yet; remaining segments will be created inside canon_root.
+            }
+            Err(e) => return Err(AppError::from(e)),
+        }
     }
 
     // Verify canonical containment of the target (if it exists) or its nearest existing ancestor
@@ -165,6 +188,21 @@ mod tests {
 
         std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
         let err = resolve_sandboxed(&root, "escape/secret.txt").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_dangling_symlink_escape() {
+        let root = temp_root("dangling");
+        let outside = temp_root("dangling_out");
+        let non_existent_target = outside.join("future_pwned.txt");
+
+        std::os::unix::fs::symlink(&non_existent_target, root.join("dangling_link.txt")).unwrap();
+        let err = resolve_sandboxed(&root, "dangling_link.txt").unwrap_err();
         assert_eq!(err.kind, ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(root);

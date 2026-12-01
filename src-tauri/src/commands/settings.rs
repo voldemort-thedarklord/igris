@@ -20,7 +20,11 @@ pub async fn set_setting(
     value: Value,
 ) -> Result<(), AppError> {
     let db = state.require_db()?;
-    tokio::task::spawn_blocking(move || settings::set_setting(&db, &key, &value))
-        .await
-        .map_err(|e| AppError::internal(format!("Task join error: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        settings::set_setting(&db, &key, &value)?;
+        let _ = db.checkpoint();
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Task join error: {e}")))?
 }

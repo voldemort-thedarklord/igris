@@ -76,10 +76,19 @@ pub struct AssistantTurn {
 
 impl OllamaClient {
     pub fn new(base_url: Option<String>) -> Self {
-        let base = base_url
+        let candidate = base_url
             .unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string())
+            .trim()
             .trim_end_matches('/')
             .to_string();
+        let base = match url::Url::parse(&candidate) {
+            Ok(parsed)
+                if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() =>
+            {
+                candidate
+            }
+            _ => DEFAULT_OLLAMA_URL.to_string(),
+        };
         let http = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()

@@ -322,13 +322,50 @@ fn validate_safe_rel_path(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn verify_relative_symlink_stays_inside(entry_rel: &Path, link_target: &Path) -> AppResult<()> {
+    let mut depth: isize = entry_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for comp in link_target.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(AppError::validation(format!(
+                    "Unsafe absolute symlink target in Piper archive: {}",
+                    link_target.display()
+                )));
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(AppError::validation(format!(
+                        "Symlink target escapes archive root: {}",
+                        link_target.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_piper_archive(archive_path: &Path, tts_dir: &Path, is_zip: bool) -> AppResult<()> {
+    const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+    let mut total_extracted: u64 = 0;
+
     if is_zip {
+        use std::io::Read;
         let file = std::fs::File::open(archive_path)?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| AppError::io(format!("Invalid Piper zip archive: {e}")))?;
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|e| AppError::io(format!("Zip entry read failed: {e}")))?;
             let Some(enclosed) = entry.enclosed_name() else {
@@ -341,8 +378,16 @@ fn extract_piper_archive(archive_path: &Path, tts_dir: &Path, is_zip: bool) -> A
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
+                let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_extracted);
                 let mut out_file = std::fs::File::create(&out_path)?;
-                std::io::copy(&mut entry, &mut out_file)?;
+                let mut limited = entry.take(remaining.saturating_add(1));
+                let copied = std::io::copy(&mut limited, &mut out_file)?;
+                total_extracted = total_extracted.saturating_add(copied);
+                if total_extracted > MAX_EXTRACT_BYTES {
+                    return Err(AppError::validation(
+                        "Piper zip archive exceeds 512 MB uncompressed size limit.",
+                    ));
+                }
             }
         }
     } else {
@@ -359,6 +404,31 @@ fn extract_piper_archive(archive_path: &Path, tts_dir: &Path, is_zip: bool) -> A
                 .map_err(|e| AppError::io(format!("Tar path invalid: {e}")))?
                 .into_owned();
             validate_safe_rel_path(&rel)?;
+
+            let etype = entry.header().entry_type();
+            if etype.is_hard_link() {
+                return Err(AppError::validation(format!(
+                    "Unsafe hardlink entry rejected in Piper archive: {}",
+                    rel.display()
+                )));
+            }
+            if etype.is_symlink() {
+                let target = entry
+                    .link_name()
+                    .map_err(|e| AppError::io(format!("Invalid tar symlink target: {e}")))?
+                    .ok_or_else(|| {
+                        AppError::validation("Tar symlink entry missing target path.")
+                    })?;
+                verify_relative_symlink_stays_inside(&rel, &target)?;
+            }
+            let entry_size = entry.header().size().unwrap_or(0);
+            total_extracted = total_extracted.saturating_add(entry_size);
+            if total_extracted > MAX_EXTRACT_BYTES {
+                return Err(AppError::validation(
+                    "Piper tar archive exceeds 512 MB uncompressed size limit.",
+                ));
+            }
+
             let out_path = tts_dir.join(&rel);
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -644,7 +714,7 @@ fn read_piper_sample_rate(json_path: &Path) -> u32 {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("audio")?.get("sample_rate")?.as_u64())
         .map(|r| r as u32)
-        .filter(|&r| r >= 8000 && r <= 96000)
+        .filter(|&r| (8000..=96000).contains(&r))
         .unwrap_or(22_050)
 }
 

@@ -86,6 +86,13 @@ pub fn spawn_detached(executable: &str, args: &[String]) -> AppResult<()> {
         use std::os::windows::process::CommandExt;
         let lower = trimmed.to_lowercase();
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            for arg in args {
+                if arg.contains(['&', '|', '^', '%', '<', '>', '\n', '\r', '\0']) {
+                    return Err(AppError::validation(
+                        "Rejected unsafe shell metacharacter in Windows batch argument.",
+                    ));
+                }
+            }
             let mut cmd = Command::new("cmd");
             cmd.arg("/C").arg(trimmed).args(args);
             cmd.stdin(Stdio::null())
@@ -137,8 +144,9 @@ pub fn detect_installed_apps() -> Vec<DetectedApp> {
             category: "editor",
             bins: &["code"],
             win_paths: &[
-                r"%LocalAppData%\Programs\Microsoft VS Code\bin\code.cmd",
                 r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe",
+                r"%LocalAppData%\Programs\Microsoft VS Code\bin\code.cmd",
+                r"%ProgramFiles%\Microsoft VS Code\Code.exe",
                 r"%ProgramFiles%\Microsoft VS Code\bin\code.cmd",
             ],
             mac_app: "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
@@ -690,7 +698,21 @@ impl AgentTool for LaunchAppTool {
     }
     fn summarize(&self, args: &Value) -> String {
         let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
-        format!("Launch application \"{app}\"")
+        let extra = args
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if extra.is_empty() {
+            format!("Launch application \"{app}\"")
+        } else {
+            format!("Launch application \"{app}\" with args \"{extra}\"")
+        }
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
         let app = args
@@ -711,6 +733,18 @@ impl AgentTool for LaunchAppTool {
                     .collect()
             })
             .unwrap_or_default();
+        if extra_args.len() > 16 {
+            return Err(AppError::validation(
+                "At most 16 CLI arguments may be passed to launch_app.",
+            ));
+        }
+        for arg in &extra_args {
+            if arg.contains(['\0', '\r', '\n']) {
+                return Err(AppError::validation(
+                    "Application arguments cannot contain NUL or newline characters.",
+                ));
+            }
+        }
 
         let db = ctx.db.clone();
         let chosen = tokio::task::spawn_blocking(move || {

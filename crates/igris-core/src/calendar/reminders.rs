@@ -116,12 +116,12 @@ mod tests {
         let sent = HashSet::new();
 
         // Too early
-        assert!(find_due_reminders(&[occ.clone()], trigger - 1, &sent).is_empty());
+        assert!(find_due_reminders(std::slice::from_ref(&occ), trigger - 1, &sent).is_empty());
         // Within 15 min window
-        let due = find_due_reminders(&[occ.clone()], trigger + 60, &sent);
+        let due = find_due_reminders(std::slice::from_ref(&occ), trigger + 60, &sent);
         assert_eq!(due.len(), 1);
         // Past 15 min grace window
-        assert!(find_due_reminders(&[occ.clone()], trigger + MAX_GRACE_SECONDS + 1, &sent).is_empty());
+        assert!(find_due_reminders(std::slice::from_ref(&occ), trigger + MAX_GRACE_SECONDS + 1, &sent).is_empty());
         // Already sent
         let mut sent2 = HashSet::new();
         sent2.insert(("e1".to_string(), 10_000, 15));

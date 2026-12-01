@@ -72,7 +72,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Prevents deleting `/`, Windows drive roots (`C:\`), or the user's home directory itself.
+/// Prevents deleting `/`, Windows drive roots (`C:\`), critical OS directories, or user home.
 pub fn is_protected_root_or_home(path: &Path) -> bool {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
     if resolved.parent().is_none() {
@@ -87,6 +87,40 @@ pub fn is_protected_root_or_home(path: &Path) -> bool {
     let drive_part = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     if drive_part.len() == 2 && drive_part.as_bytes()[1] == b':' {
         return true;
+    }
+
+    let lower_slash = drive_part.replace('\\', "/").to_ascii_lowercase();
+    // Protect critical top-level Unix OS directories
+    if matches!(
+        lower_slash.as_str(),
+        "/bin"
+            | "/sbin"
+            | "/usr"
+            | "/etc"
+            | "/lib"
+            | "/lib64"
+            | "/boot"
+            | "/var"
+            | "/dev"
+            | "/proc"
+            | "/sys"
+            | "/system"
+            | "/library"
+            | "/users"
+            | "/home"
+    ) {
+        return true;
+    }
+
+    // Protect critical Windows system directories regardless of drive letter (<X>:/windows, etc.)
+    if lower_slash.len() >= 3 && lower_slash.as_bytes()[1] == b':' && lower_slash.as_bytes()[2] == b'/' {
+        let after_drive = &lower_slash[2..];
+        if matches!(
+            after_drive,
+            "/windows" | "/program files" | "/program files (x86)" | "/users" | "/programdata"
+        ) {
+            return true;
+        }
     }
 
     if let Some(home) = dirs::home_dir() {
@@ -111,12 +145,17 @@ pub fn open_os_path(path: &Path) -> AppResult<()> {
     {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", &path.to_string_lossy()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000);
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            &format!("Start-Process -FilePath '{escaped}'"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000);
         cmd.spawn()
             .map_err(|e| AppError::io(format!("Failed to open '{}': {e}", path.display())))?;
     }
@@ -148,24 +187,70 @@ pub fn open_os_path(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<u64> {
+const MAX_COPY_FILES: u64 = 20_000;
+const MAX_COPY_DEPTH: usize = 64;
+
+fn canonicalize_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let norm = normalize_lexical(path);
+    let mut probe = norm.clone();
+    let mut tail = Vec::new();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            return norm;
+        };
+        tail.push(name.to_os_string());
+        if !probe.pop() {
+            return norm;
+        }
+    }
+    let Ok(mut base) = std::fs::canonicalize(&probe) else {
+        return norm;
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    files_copied: &mut u64,
+    depth: usize,
+) -> AppResult<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(AppError::validation(
+            "Directory copy exceeded maximum nesting depth (64).",
+        ));
+    }
     std::fs::create_dir_all(dst).map_err(|e| {
         AppError::io(format!(
             "Failed to create destination directory '{}': {e}",
             dst.display()
         ))
     })?;
-    let mut files_copied = 0u64;
     for entry in std::fs::read_dir(src)
         .map_err(|e| AppError::io(format!("Failed to read '{}': {e}", src.display())))?
     {
         let entry = entry.map_err(|e| AppError::io(e.to_string()))?;
+        let ftype = entry.file_type().map_err(|e| AppError::io(e.to_string()))?;
+        // Never follow symlinks when copying trees to avoid infinite loops and exfiltration.
+        if ftype.is_symlink() {
+            continue;
+        }
         let child_src = entry.path();
         let child_dst = dst.join(entry.file_name());
-        let ftype = entry.file_type().map_err(|e| AppError::io(e.to_string()))?;
         if ftype.is_dir() {
-            files_copied += copy_dir_recursive(&child_src, &child_dst)?;
+            copy_dir_recursive(&child_src, &child_dst, files_copied, depth + 1)?;
         } else {
+            if *files_copied >= MAX_COPY_FILES {
+                return Err(AppError::validation(format!(
+                    "Directory copy exceeded file limit ({MAX_COPY_FILES})."
+                )));
+            }
             std::fs::copy(&child_src, &child_dst).map_err(|e| {
                 AppError::io(format!(
                     "Failed to copy '{}' to '{}': {e}",
@@ -173,10 +258,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<u64> {
                     child_dst.display()
                 ))
             })?;
-            files_copied += 1;
+            *files_copied += 1;
         }
     }
-    Ok(files_copied)
+    Ok(())
 }
 
 pub fn register_fs_tools(registry: &mut ToolRegistry) {
@@ -476,6 +561,7 @@ impl AgentTool for OsReadFileTool {
 
         let db = ctx.db.clone();
         let payload = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
             ensure_os_fs_enabled(&db)?;
             let path = expand_user_path(&raw_path)?;
             if !path.is_file() {
@@ -484,14 +570,24 @@ impl AgentTool for OsReadFileTool {
                     path.display()
                 )));
             }
-            let raw = std::fs::read(&path)
+            const MAX_RAW_READ_BYTES: usize = 2 * 1024 * 1024;
+            let file = std::fs::File::open(&path)
+                .map_err(|e| AppError::io(format!("Failed to open '{}': {e}", path.display())))?;
+            let actual_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut raw = Vec::new();
+            file.take((MAX_RAW_READ_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
                 .map_err(|e| AppError::io(format!("Failed to read '{}': {e}", path.display())))?;
+            let read_capped = raw.len() > MAX_RAW_READ_BYTES;
+            if read_capped {
+                raw.truncate(MAX_RAW_READ_BYTES);
+            }
             let probe = &raw[..raw.len().min(4096)];
             if probe.contains(&0u8) {
                 return Ok::<_, AppError>(json!({
                     "path": path.to_string_lossy(),
                     "binary": true,
-                    "size_bytes": raw.len(),
+                    "size_bytes": actual_size,
                     "message": "Binary file detected; text preview omitted."
                 }));
             }
@@ -505,7 +601,7 @@ impl AgentTool for OsReadFileTool {
             } else {
                 String::new()
             };
-            let mut truncated = false;
+            let mut truncated = read_capped;
             if sliced.len() > max_bytes {
                 let mut end = max_bytes;
                 while !sliced.is_char_boundary(end) {
@@ -517,7 +613,7 @@ impl AgentTool for OsReadFileTool {
             Ok(json!({
                 "path": path.to_string_lossy(),
                 "binary": false,
-                "size_bytes": raw.len(),
+                "size_bytes": actual_size,
                 "total_lines": total_lines,
                 "start_line": from_idx + 1,
                 "end_line": to_idx,
@@ -877,7 +973,15 @@ impl AgentTool for OsCopyPathTool {
                 )));
             }
             if src.is_dir() {
-                let count = copy_dir_recursive(&src, &dst)?;
+                let canon_src = std::fs::canonicalize(&src).unwrap_or_else(|_| normalize_lexical(&src));
+                let canon_dst = canonicalize_or_ancestor(&dst);
+                if canon_dst.starts_with(&canon_src) {
+                    return Err(AppError::validation(
+                        "Cannot copy a directory into itself or a subdirectory.",
+                    ));
+                }
+                let mut count = 0u64;
+                copy_dir_recursive(&src, &dst, &mut count, 0)?;
                 Ok::<_, AppError>(json!({
                     "ok": true,
                     "source": src.to_string_lossy(),
@@ -963,18 +1067,44 @@ impl AgentTool for OsDeletePathTool {
         let payload = tokio::task::spawn_blocking(move || {
             ensure_os_fs_enabled(&db)?;
             let path = expand_user_path(&raw_path)?;
-            if !path.exists() {
-                return Err(AppError::not_found(format!(
-                    "Path does not exist: {}",
-                    path.display()
-                )));
-            }
+            let sym_meta = std::fs::symlink_metadata(&path).map_err(|_| {
+                AppError::not_found(format!("Path does not exist: {}", path.display()))
+            })?;
             if is_protected_root_or_home(&path) {
                 return Err(AppError::validation(
-                    "Refusing to delete filesystem root or user home directory.",
+                    "Refusing to delete filesystem root, critical system directory, or home directory.",
                 ));
             }
-            if path.is_dir() {
+            if sym_meta.file_type().is_symlink() {
+                // Remove only the symlink itself; never follow symlinks to wipe external targets.
+                #[cfg(windows)]
+                {
+                    if path.is_dir() {
+                        std::fs::remove_dir(&path).map_err(|e| {
+                            AppError::io(format!(
+                                "Failed to remove symlink '{}': {e}",
+                                path.display()
+                            ))
+                        })?;
+                    } else {
+                        std::fs::remove_file(&path).map_err(|e| {
+                            AppError::io(format!(
+                                "Failed to remove symlink '{}': {e}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    std::fs::remove_file(&path).map_err(|e| {
+                        AppError::io(format!(
+                            "Failed to remove symlink '{}': {e}",
+                            path.display()
+                        ))
+                    })?;
+                }
+            } else if sym_meta.is_dir() {
                 if recursive {
                     std::fs::remove_dir_all(&path).map_err(|e| {
                         AppError::io(format!(
@@ -1087,10 +1217,70 @@ mod tests {
     #[test]
     fn protects_root_and_home_from_deletion() {
         assert!(is_protected_root_or_home(Path::new("/")));
+        assert!(is_protected_root_or_home(Path::new("/etc")));
+        assert!(is_protected_root_or_home(Path::new("/usr")));
         if let Some(home) = dirs::home_dir() {
             assert!(is_protected_root_or_home(&home));
         }
         assert!(!is_protected_root_or_home(&std::env::temp_dir().join("safe_subdir")));
+    }
+
+    #[tokio::test]
+    async fn blocks_copy_into_self_caps_large_reads_and_removes_symlinks_safely() {
+        let (ctx, dir) = test_ctx();
+
+        // 1. Copy directory into itself must be blocked
+        let src_dir = dir.join("src_tree");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), "hello").unwrap();
+        let self_err = OsCopyPathTool
+            .execute(
+                &ctx,
+                json!({
+                    "source": src_dir.to_string_lossy(),
+                    "destination": src_dir.join("nested_copy").to_string_lossy()
+                }),
+            )
+            .await
+            .expect_err("copy into self must fail");
+        assert!(self_err.message.contains("itself"));
+
+        // 2. Reading a >2MB file is capped and marks truncated = true
+        let big_file = dir.join("big.log");
+        let chunk = "A".repeat(256 * 1024);
+        let mut big = String::with_capacity(3 * 1024 * 1024);
+        for _ in 0..10 {
+            big.push_str(&chunk);
+            big.push('\n');
+        }
+        std::fs::write(&big_file, &big).unwrap();
+        let read_big = OsReadFileTool
+            .execute(&ctx, json!({ "path": big_file.to_string_lossy() }))
+            .await
+            .expect("big read succeeds safely");
+        let v: Value = serde_json::from_str(&read_big.content).unwrap();
+        assert_eq!(v.get("truncated").and_then(|b| b.as_bool()), Some(true));
+        assert!(v.get("size_bytes").and_then(|n| n.as_u64()).unwrap() > 2 * 1024 * 1024);
+
+        // 3. Deleting a directory symlink removes only the symlink, preserving target contents
+        #[cfg(unix)]
+        {
+            let victim_dir = dir.join("important_dir");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let victim_file = victim_dir.join("keep.txt");
+            std::fs::write(&victim_file, "important").unwrap();
+            let link_path = dir.join("link_to_dir");
+            std::os::unix::fs::symlink(&victim_dir, &link_path).unwrap();
+
+            OsDeletePathTool
+                .execute(&ctx, json!({ "path": link_path.to_string_lossy(), "recursive": true }))
+                .await
+                .expect("symlink delete");
+            assert!(victim_file.is_file(), "target file must not be deleted");
+            assert!(std::fs::symlink_metadata(&link_path).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

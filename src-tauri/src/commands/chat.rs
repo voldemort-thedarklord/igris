@@ -23,6 +23,24 @@ pub struct TauriApprovalGate {
     pub pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
 }
 
+struct ApprovalCleanupGuard {
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for ApprovalCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let pending = self.pending.clone();
+            let id = self.id.clone();
+            tokio::spawn(async move {
+                pending.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ApprovalGate for TauriApprovalGate {
     async fn request_approval(&self, req: ApprovalRequest) -> AppResult<ApprovalDecisionPayload> {
@@ -31,12 +49,19 @@ impl ApprovalGate for TauriApprovalGate {
             let mut map = self.pending.lock().await;
             map.insert(req.id.clone(), tx);
         }
-        rx.await.map_err(|_| {
+        let mut guard = ApprovalCleanupGuard {
+            pending: self.pending.clone(),
+            id: req.id,
+            armed: true,
+        };
+        let result = rx.await.map_err(|_| {
             AppError::new(
                 ErrorKind::Cancelled,
                 "Approval request was cancelled before user response.",
             )
-        })
+        });
+        guard.armed = false;
+        result
     }
 }
 

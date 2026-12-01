@@ -84,7 +84,8 @@ where
     }
 
     let total_bytes = resp.content_length();
-    let installer_path = std::env::temp_dir().join("Igris_OllamaSetup.exe");
+    let installer_path =
+        std::env::temp_dir().join(format!("Igris_OllamaSetup_{}.exe", uuid::Uuid::new_v4()));
     let mut file = tokio::fs::File::create(&installer_path).await?;
 
     let mut downloaded: u64 = 0;
@@ -111,6 +112,14 @@ where
     file.flush().await?;
     drop(file);
 
+    if let Some(expected) = total_bytes {
+        if downloaded != expected {
+            let _ = tokio::fs::remove_file(&installer_path).await;
+            return Err(AppError::network(format!(
+                "Ollama installer download incomplete ({downloaded} of {expected} bytes)."
+            )));
+        }
+    }
     if header_len < 2 || &header != b"MZ" || downloaded < 1_000_000 {
         let _ = tokio::fs::remove_file(&installer_path).await;
         return Err(AppError::validation(

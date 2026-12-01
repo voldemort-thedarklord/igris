@@ -371,16 +371,33 @@ where
                             app_ev.summary = Some(summary.clone());
                             emit(app_ev);
 
-                            let decision = approval_gate
-                                .request_approval(ApprovalRequest {
-                                    id: approval_id,
-                                    conversation_id: conversation_id.to_string(),
-                                    tool_name: tool_name.clone(),
-                                    args: args.clone(),
-                                    risk,
-                                    summary,
-                                })
-                                .await?;
+                            let mut cancel_wait = cancel.clone();
+                            let req = ApprovalRequest {
+                                id: approval_id,
+                                conversation_id: conversation_id.to_string(),
+                                tool_name: tool_name.clone(),
+                                args: args.clone(),
+                                risk,
+                                summary,
+                            };
+                            let decision = tokio::select! {
+                                res = approval_gate.request_approval(req) => res?,
+                                _ = async {
+                                    loop {
+                                        if *cancel_wait.borrow() {
+                                            break;
+                                        }
+                                        if cancel_wait.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => {
+                                    return Err(AppError::new(
+                                        ErrorKind::Cancelled,
+                                        "Generation cancelled.",
+                                    ));
+                                }
+                            };
 
                             match decision.decision {
                                 ApprovalDecision::Approve => {
@@ -950,6 +967,49 @@ mod tests {
         assert!(app_jsx.contains("Counter App"));
 
         let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_pending_approval_aborts_immediately() {
+        struct HangingGate;
+        #[async_trait]
+        impl ApprovalGate for HangingGate {
+            async fn request_approval(
+                &self,
+                _req: ApprovalRequest,
+            ) -> AppResult<ApprovalDecisionPayload> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let (db, ctx, path) = setup_ctx();
+        let conv = create_conversation(&db, None).unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(FakeHighTool));
+
+        let model = ScriptedModel::new(vec![AssistantTurn {
+            content: String::new(),
+            tool_calls: vec![tool_call("danger_op", json!({}))],
+        }]);
+        let gate = HangingGate;
+        let (tx, rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_agent_turn(&model, "mock", &ctx, &reg, &gate, &conv.id, "run dangerous op", rx, |_| {}),
+        )
+        .await
+        .expect("cancel must not hang")
+        .expect_err("must return Cancelled");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+
         let _ = std::fs::remove_file(path);
     }
 }

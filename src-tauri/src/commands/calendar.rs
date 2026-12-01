@@ -4,7 +4,7 @@ use igris_core::calendar::{
     CalendarOccurrence, EventInput, WindowsCalendarSyncStatus,
 };
 use igris_core::error::AppError;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::state::AppState;
@@ -90,7 +90,16 @@ pub async fn open_in_windows_calendar(
     let ics = tokio::task::spawn_blocking(move || export_all_ics(&db))
         .await
         .map_err(|e| AppError::internal(e.to_string()))??;
-    let path = std::env::temp_dir().join("igris-calendar-export.ics");
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    tokio::fs::create_dir_all(&dir).await?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("igris-calendar-{}-{nanos}.ics", std::process::id()));
     tokio::fs::write(&path, ics).await?;
     app.opener()
         .open_path(path.to_string_lossy().to_string(), None::<&str>)
