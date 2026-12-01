@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Mic, Plus, RefreshCw, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
+import { FolderCode, Mic, Plus, RefreshCw, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { api, normalizeError } from "../../lib/api";
 import { events, subscribeEvent } from "../../lib/events";
 import { formatBytes } from "../../lib/format";
@@ -11,6 +11,7 @@ import { DarkSelect } from "../../components/DarkSelect";
 import type { Conversation } from "../../bindings/Conversation";
 import type { ChatMessage } from "../../bindings/ChatMessage";
 import type { InstalledModel } from "../../bindings/InstalledModel";
+import type { ProjectRecord } from "../../bindings/ProjectRecord";
 import type { VoiceState } from "../../bindings/VoiceState";
 
 interface ChatViewProps {
@@ -37,8 +38,10 @@ export function ChatView({
   const [liveSteps, setLiveSteps] = useState<ToolStepData[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [autoSpeak, setAutoSpeak] = useState(false);
+  const [recentBuiltProject, setRecentBuiltProject] = useState<ProjectRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { pendingVoiceCommand, setPendingVoiceCommand } = useAppStore();
+  const { pendingVoiceCommand, setPendingVoiceCommand, setActiveSection, setSelectedProjectId } =
+    useAppStore();
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
@@ -115,7 +118,10 @@ export function ChatView({
   }, [pendingVoiceCommand, setPendingVoiceCommand]);
 
   useEffect(() => {
-    return subscribeEvent(events.onChatEvent, (ev) => {
+    const unlistenBuilt = subscribeEvent(events.onProjectCreated, (proj) => {
+      setRecentBuiltProject(proj);
+    });
+    const unlistenChat = subscribeEvent(events.onChatEvent, (ev) => {
       if (ev.conversation_id !== activeIdRef.current) return;
 
       switch (ev.kind) {
@@ -190,6 +196,10 @@ export function ChatView({
         }
       }
     });
+    return () => {
+      unlistenBuilt();
+      unlistenChat();
+    };
   }, []);
 
   const handleNewChat = async () => {
@@ -518,7 +528,28 @@ export function ChatView({
           </div>
         </div>
 
-        <div className="border-t border-border bg-bg p-4">
+        <div className="border-t border-border bg-bg p-4 space-y-2">
+          {recentBuiltProject && (
+            <div className="mx-auto flex max-w-3xl items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <FolderCode className="h-4 w-4 shrink-0 text-accent" />
+                <span className="truncate text-text">
+                  Project Ready: <strong>{recentBuiltProject.name}</strong> (
+                  {recentBuiltProject.template})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedProjectId(recentBuiltProject.id);
+                  setActiveSection("projects");
+                }}
+                className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-bg hover:opacity-90"
+              >
+                Open in Projects Studio
+              </button>
+            </div>
+          )}
           <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-border bg-surface p-2">
             <button
               type="button"
@@ -545,7 +576,7 @@ export function ChatView({
                   void handleSend();
                 }
               }}
-              placeholder="Message Igris... (Enter to send, Shift+Enter for newline)"
+              placeholder='Ask Igris anything... or type "build ..." to create a project (Enter to send)'
               rows={2}
               className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text placeholder:text-muted/60 focus:outline-none"
             />

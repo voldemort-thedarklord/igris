@@ -1,3 +1,4 @@
+pub mod builder;
 pub mod commands;
 pub mod preview_server;
 pub mod sandbox;

@@ -12,6 +12,7 @@ use igris_core::chat_store::{
 };
 use igris_core::error::{AppError, AppResult, ErrorKind};
 use igris_core::ollama::client::OllamaClient;
+use igris_core::projects::builder::BuildProjectResult;
 use igris_core::settings::get_setting_string;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, watch, Mutex};
@@ -184,6 +185,12 @@ pub async fn launch_agent_turn(
                             }
                         }
                     });
+                } else if ev.kind == "tool_result" && ev.tool_name.as_deref() == Some("build_project") {
+                    if let Some(ref json_str) = ev.result {
+                        if let Ok(built) = serde_json::from_str::<BuildProjectResult>(json_str) {
+                            let _ = app_for_approval.emit("projects://created", &built.project);
+                        }
+                    }
                 }
                 let _ = app_emit.emit("chat://event", ev);
             },

@@ -23,6 +23,7 @@ use crate::ollama::client::{AssistantTurn, OllamaClient};
 use crate::ollama::types::{
     OllamaChatMessage, OllamaChatRequest, OllamaOptions, OllamaToolCall, OllamaToolFunctionCall,
 };
+use crate::projects::builder::{parse_build_command, run_build_project_pipeline};
 use crate::settings::get_setting_bool;
 
 const MAX_AGENT_ITERATIONS: usize = 8;
@@ -163,6 +164,63 @@ where
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
+
+    // Deterministic project builder: any command starting with `build ` (or `/build `)
+    // scaffolds and generates the requested project directly in one reliable pass.
+    if let (Some(ws_dir), Some(intent)) = (ctx.workspace_dir.as_ref(), parse_build_command(user_text))
+    {
+        let start_args = serde_json::json!({
+            "name": intent.project_name,
+            "template": intent.template.as_str(),
+            "prompt": intent.prompt,
+        });
+        let mut ev_start = ChatEvent::base(conversation_id, "tool_start");
+        ev_start.tool_name = Some("build_project".to_string());
+        ev_start.args = Some(start_args);
+        emit(ev_start);
+
+        let build_res = run_build_project_pipeline(
+            model,
+            model_name,
+            &ctx.db,
+            ws_dir,
+            &intent,
+            None,
+            cancel.clone(),
+            |prog| {
+                let mut ev_tok = ChatEvent::base(conversation_id, "token");
+                ev_tok.delta = Some(format!("• {}\n", prog.message));
+                emit(ev_tok);
+            },
+        )
+        .await?;
+
+        let result_json = serde_json::to_string(&build_res)?;
+        let mut ev_res = ChatEvent::base(conversation_id, "tool_result");
+        ev_res.tool_name = Some("build_project".to_string());
+        ev_res.result = Some(result_json);
+        emit(ev_res);
+
+        emit(ChatEvent::base(conversation_id, "reset_content"));
+        let mut ev_sum = ChatEvent::base(conversation_id, "token");
+        ev_sum.delta = Some(build_res.summary.clone());
+        emit(ev_sum);
+
+        let db_clone = ctx.db.clone();
+        let conv_id_clone = conversation_id.to_string();
+        let summary_clone = build_res.summary.clone();
+        let saved_msg = tokio::task::spawn_blocking(move || {
+            append_message(&db_clone, &conv_id_clone, "assistant", &summary_clone, None, None)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
+
+        let mut msg_done_ev = ChatEvent::base(conversation_id, "message_done");
+        msg_done_ev.message_id = Some(saved_msg.id);
+        emit(msg_done_ev);
+        emit(ChatEvent::base(conversation_id, "done"));
+        return Ok(());
+    }
 
     let system_prompt = build_system_prompt_with_apps(
         Local::now(),
@@ -840,6 +898,58 @@ mod tests {
             Some("tusharvinakoti03@gmail.com")
         );
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn build_command_runs_deterministic_pipeline_with_mock_model() {
+        use crate::projects::templates::{list_projects, read_project_file};
+
+        let (db, mut ctx, path) = setup_ctx();
+        let ws = std::env::temp_dir().join(format!("igris_loop_ws_{}", uuid::Uuid::new_v4()));
+        ctx.workspace_dir = Some(ws.clone());
+        let conv = create_conversation(&db, None).unwrap();
+        let reg = ToolRegistry::new();
+
+        let model = ScriptedModel::new(vec![AssistantTurn {
+            content: "===FILE: src/App.jsx===\nexport default function App() { return <h1>Counter App</h1>; }\n===END_FILE===".into(),
+            tool_calls: Vec::new(),
+        }]);
+        let gate = RecordingGate::new(ApprovalDecision::Deny);
+        let (_tx, rx) = watch::channel(false);
+        let mut saw_tool_result = false;
+        let mut saw_done = false;
+
+        run_agent_turn(
+            &model,
+            "mock",
+            &ctx,
+            &reg,
+            &gate,
+            &conv.id,
+            "build a counter app in react",
+            rx,
+            |ev| {
+                if ev.kind == "tool_result" && ev.tool_name.as_deref() == Some("build_project") {
+                    saw_tool_result = true;
+                }
+                if ev.kind == "done" {
+                    saw_done = true;
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(saw_tool_result);
+        assert!(saw_done);
+        let projs = list_projects(&db).unwrap();
+        assert_eq!(projs.len(), 1);
+        assert_eq!(projs[0].template, "react-vite");
+        let app_jsx = read_project_file(&ws, &projs[0].rel_path, "src/App.jsx").unwrap();
+        assert!(app_jsx.contains("Counter App"));
+
+        let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_file(path);
     }
 }

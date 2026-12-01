@@ -25,6 +25,8 @@ import type { MailDraft } from "../bindings/MailDraft";
 import type { SendMailInput } from "../bindings/SendMailInput";
 import type { ProjectRecord } from "../bindings/ProjectRecord";
 import type { ProjectFileEntry } from "../bindings/ProjectFileEntry";
+import type { ProjectTemplateInfo } from "../bindings/ProjectTemplateInfo";
+import type { BuildProjectResult } from "../bindings/BuildProjectResult";
 import type { VoiceConfig } from "../bindings/VoiceConfig";
 import type { VoiceState } from "../bindings/VoiceState";
 import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
@@ -172,6 +174,19 @@ export const api = {
   stopProjectCommand: (projectId: string) =>
     invoke<void>("stop_project_command", { projectId }),
   startPreview: (projectId: string) => invoke<string>("start_preview", { projectId }),
+  listProjectTemplates: () => invoke<ProjectTemplateInfo[]>("list_project_templates"),
+  deleteProjectFile: (projectId: string, path: string) =>
+    invoke<void>("delete_project_file", { projectId, path }),
+  buildProjectWithAi: (
+    prompt: string,
+    templateOverride?: string | null,
+    nameOverride?: string | null
+  ) =>
+    invoke<BuildProjectResult>("build_project_with_ai", {
+      prompt,
+      templateOverride: templateOverride ?? null,
+      nameOverride: nameOverride ?? null,
+    }),
 
   // Voice & Wake Word
   getVoiceConfig: () => invoke<VoiceConfig>("get_voice_config"),

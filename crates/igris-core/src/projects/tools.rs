@@ -42,7 +42,7 @@ impl AgentTool for CreateProjectTool {
         "create_project"
     }
     fn description(&self) -> &'static str {
-        "Create a new web project from an embedded template: html, react-vite, or nextjs."
+        "Create a new project from an embedded multi-language template (html, react-vite, react-ts, nextjs, vue-vite, node-ts, python, python-fastapi, rust, go, java, cpp)."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -50,7 +50,10 @@ impl AgentTool for CreateProjectTool {
             "required": ["name", "template"],
             "properties": {
                 "name": { "type": "string" },
-                "template": { "type": "string", "enum": ["html", "react-vite", "nextjs"] }
+                "template": {
+                    "type": "string",
+                    "enum": ["html", "react-vite", "react-ts", "nextjs", "vue-vite", "node-ts", "python", "python-fastapi", "rust", "go", "java", "cpp"]
+                }
             }
         })
     }
@@ -242,7 +245,7 @@ impl AgentTool for RunProjectCommandTool {
         "run_command"
     }
     fn description(&self) -> &'static str {
-        "Run an allow-listed npm command (npm install, npm run dev|build|start|lint) inside a Igris web project."
+        "Run an allow-listed command inside a sandboxed Igris project (npm install/run, node, python3, pip, pytest, uvicorn, cargo, go, javac/java, g++, ./app)."
     }
     fn parameters_schema(&self) -> Value {
         json!({

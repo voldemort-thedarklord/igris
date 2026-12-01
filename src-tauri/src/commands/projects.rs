@@ -1,13 +1,21 @@
 use igris_core::error::AppError;
+use igris_core::ollama::client::OllamaClient;
+use igris_core::projects::builder::{
+    derive_project_name, detect_template_from_prompt, parse_build_command,
+    run_build_project_pipeline, BuildIntent, BuildProjectResult, ProjectBuildProgressEvent,
+};
 use igris_core::projects::commands::ProjectCommandOutputEvent;
 use igris_core::projects::sandbox::resolve_sandboxed;
 use igris_core::projects::templates::{
-    create_project_from_template, delete_project_record, find_project, list_project_files as core_list_files,
+    all_project_templates, create_project_from_template, delete_project_file as core_delete_file,
+    delete_project_record, find_project, list_project_files as core_list_files,
     list_projects as core_list_projects, read_project_file as core_read_file,
     write_project_file as core_write_file, ProjectFileEntry, ProjectRecord, ProjectTemplate,
+    ProjectTemplateInfo,
 };
-use igris_core::settings::set_setting;
+use igris_core::settings::{get_setting_string, set_setting};
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::watch;
 
 use crate::state::AppState;
 
@@ -184,7 +192,92 @@ pub async fn start_preview(
         state.preview_mgr.start_or_get(&proj.id, proj_dir)
     } else {
         Err(AppError::validation(
-            "Start `npm run dev` first; the preview URL is detected automatically from dev server output.",
+            "Start the dev server (e.g. `npm run dev` or `uvicorn main:app --reload --port 8000`) first; the preview URL is detected automatically.",
         ))
     }
+}
+
+#[tauri::command]
+pub async fn list_project_templates() -> Result<Vec<ProjectTemplateInfo>, AppError> {
+    Ok(all_project_templates())
+}
+
+#[tauri::command]
+pub async fn delete_project_file(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let (db, ws) = resolve_ws(&state).await?;
+    tokio::task::spawn_blocking(move || {
+        let proj = find_project(&db, &project_id)?;
+        core_delete_file(&ws, &proj.rel_path, &path)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn build_project_with_ai(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prompt: String,
+    template_override: Option<String>,
+    name_override: Option<String>,
+) -> Result<BuildProjectResult, AppError> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("Describe the project to build."));
+    }
+
+    let (db, ws) = resolve_ws(&state).await?;
+    let db_c = db.clone();
+    let (active_model, ollama_url) = tokio::task::spawn_blocking(move || {
+        let m = get_setting_string(&db_c, "active_model")?;
+        let u = get_setting_string(&db_c, "ollama_url")?;
+        Ok::<_, AppError>((m, u))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    let model_name = active_model.ok_or_else(|| {
+        AppError::validation("No active Ollama model selected. Choose one in Settings.")
+    })?;
+
+    let mut intent = parse_build_command(trimmed).unwrap_or_else(|| BuildIntent {
+        prompt: trimmed.to_string(),
+        project_name: derive_project_name(trimmed),
+        template: detect_template_from_prompt(trimmed),
+    });
+
+    if let Some(ref tmpl_str) = template_override {
+        if !tmpl_str.trim().is_empty() {
+            intent.template = ProjectTemplate::parse(tmpl_str)?;
+        }
+    }
+    if let Some(ref name_str) = name_override {
+        if !name_str.trim().is_empty() {
+            intent.project_name = name_str.trim().to_string();
+        }
+    }
+
+    let client = OllamaClient::new(ollama_url);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let app_prog = app.clone();
+    let result = run_build_project_pipeline(
+        &client,
+        &model_name,
+        &db,
+        &ws,
+        &intent,
+        Some(state.preview_mgr.as_ref()),
+        cancel_rx,
+        move |ev: ProjectBuildProgressEvent| {
+            let _ = app_prog.emit("projects://build-progress", ev);
+        },
+    )
+    .await?;
+
+    let _ = app.emit("projects://created", &result.project);
+    Ok(result)
 }
