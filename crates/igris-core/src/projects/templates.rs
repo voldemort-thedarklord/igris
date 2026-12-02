@@ -239,7 +239,10 @@ impl ProjectTemplate {
                 description: "Standard Java application with javac compile & run.".into(),
                 entry_file: "src/Main.java".into(),
                 supports_preview: false,
-                quick_commands: vec!["javac src/Main.java".into(), "java -cp src Main".into()],
+                quick_commands: vec![
+                    "javac -cp src src/Main.java".into(),
+                    "java -cp src Main".into(),
+                ],
             },
             Self::Cpp => ProjectTemplateInfo {
                 id: "cpp".into(),

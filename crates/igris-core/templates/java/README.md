@@ -1,4 +1,4 @@
 # Java Project
 
-- Compile: `javac src/Main.java`
+- Compile: `javac -cp src src/Main.java`
 - Run: `java -cp src Main`

@@ -414,15 +414,43 @@ pub fn parse_allowed_project_command(raw: &str) -> AppResult<ParsedProjectComman
             })
         }
         "javac" => {
-            if tokens.len() != 2 || !is_safe_rel_path_arg(tokens[1]) {
+            let mut idx = 1;
+            let mut args = Vec::new();
+            if tokens.get(idx).copied() == Some("-cp") {
+                let Some(&cp_dir) = tokens.get(idx + 1) else {
+                    return Err(AppError::new(
+                        ErrorKind::PermissionDenied,
+                        "Expected classpath directory after '-cp'.",
+                    ));
+                };
+                if !is_safe_rel_path_arg(cp_dir) {
+                    return Err(AppError::new(
+                        ErrorKind::PermissionDenied,
+                        "Unsafe classpath directory for 'javac -cp'.",
+                    ));
+                }
+                args.push("-cp".to_string());
+                args.push(cp_dir.to_string());
+                idx += 2;
+            }
+            let file_args = &tokens[idx..];
+            if file_args.is_empty()
+                || file_args.len() > 16
+                || !file_args
+                    .iter()
+                    .all(|tok| is_safe_rel_path_arg(tok) && tok.ends_with(".java"))
+            {
                 return Err(AppError::new(
                     ErrorKind::PermissionDenied,
-                    "Expected 'javac <safe-relative-file.java>'.",
+                    "Expected 'javac [-cp <safe-dir>] <safe-relative-file.java...>'.",
                 ));
+            }
+            for &f in file_args {
+                args.push(f.to_string());
             }
             Ok(ParsedProjectCommand {
                 program: "javac".to_string(),
-                args: vec![tokens[1].to_string()],
+                args,
                 is_daemon: false,
             })
         }
@@ -770,6 +798,10 @@ mod tests {
         assert_eq!(cpp.program, "g++");
         assert_eq!(cpp.args, vec!["-std=c++17", "src/main.cpp", "-o", "app"]);
 
+        let javac_multi = parse_allowed_project_command("javac -cp src src/Main.java").unwrap();
+        assert_eq!(javac_multi.program, "javac");
+        assert_eq!(javac_multi.args, vec!["-cp", "src", "src/Main.java"]);
+
         let bin = parse_allowed_project_command("./app").unwrap();
         assert_eq!(bin.program, "./app");
 
@@ -780,6 +812,8 @@ mod tests {
             "uvicorn main:app --port 80",
             "./../evil",
             "bash -c whoami",
+            "javac -cp /etc src/Main.java",
+            "javac src/Main.java; rm -rf",
         ] {
             let err = parse_allowed_project_command(bad).unwrap_err();
             assert_eq!(err.kind, ErrorKind::PermissionDenied, "expected block for {bad}");
