@@ -330,6 +330,25 @@ impl LocalWhisperStt {
     }
 }
 
+/// Returns true when a Whisper segment represents genuine speech rather than a noise hallucination.
+pub fn should_accept_whisper_segment(
+    no_speech_prob: f32,
+    avg_token_prob: Option<f32>,
+    single_segment: bool,
+) -> bool {
+    let max_no_speech = if single_segment { 0.50 } else { 0.65 };
+    if !no_speech_prob.is_finite() || no_speech_prob >= max_no_speech {
+        return false;
+    }
+    if let Some(p) = avg_token_prob {
+        let min_token_prob = if single_segment { 0.45 } else { 0.30 };
+        if !p.is_finite() || p < min_token_prob {
+            return false;
+        }
+    }
+    true
+}
+
 impl SpeechRecognizer for LocalWhisperStt {
     fn transcribe(
         &self,
@@ -358,6 +377,12 @@ impl SpeechRecognizer for LocalWhisperStt {
         params.set_no_context(true);
         params.set_no_timestamps(true);
         params.set_single_segment(single_segment);
+        params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
+        params.set_no_speech_thold(0.6);
+        params.set_logprob_thold(-1.0);
+        params.set_temperature(0.0);
+        params.set_temperature_inc(0.0);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -374,7 +399,30 @@ impl SpeechRecognizer for LocalWhisperStt {
 
         let mut text = String::new();
         for seg in state.as_iter() {
-            text.push_str(&seg.to_string());
+            let no_speech = seg.no_speech_probability();
+            let mut prob_sum = 0.0f32;
+            let mut prob_count = 0usize;
+            for i in 0..seg.n_tokens() {
+                if let Some(tok) = seg.get_token(i) {
+                    if let Ok(tok_str) = tok.to_str_lossy() {
+                        let t = tok_str.trim();
+                        if !t.is_empty()
+                            && !t.starts_with('[')
+                            && !t.starts_with('<')
+                            && !t.starts_with('(')
+                        {
+                            prob_sum += tok.token_probability();
+                            prob_count += 1;
+                        }
+                    }
+                }
+            }
+            let avg_token_prob = (prob_count > 0).then(|| prob_sum / prob_count as f32);
+            if should_accept_whisper_segment(no_speech, avg_token_prob, single_segment) {
+                if let Ok(seg_str) = seg.to_str_lossy() {
+                    text.push_str(&seg_str);
+                }
+            }
         }
         Ok(text.trim().to_string())
     }
@@ -399,6 +447,17 @@ mod tests {
         assert_eq!(cat[0].id, "tiny.en");
         assert_eq!(cat[1].id, "base.en");
         assert_eq!(cat[2].id, "small.en");
+    }
+
+    #[test]
+    fn whisper_segment_filter_rejects_high_no_speech_and_low_confidence() {
+        assert!(!should_accept_whisper_segment(0.70, Some(0.90), true));
+        assert!(!should_accept_whisper_segment(0.50, Some(0.90), true));
+        assert!(!should_accept_whisper_segment(0.10, Some(0.30), true));
+        assert!(!should_accept_whisper_segment(f32::NAN, Some(0.90), true));
+        assert!(should_accept_whisper_segment(0.15, Some(0.65), true));
+        assert!(should_accept_whisper_segment(0.55, Some(0.40), false));
+        assert!(!should_accept_whisper_segment(0.55, Some(0.20), false));
     }
 
     #[test]
@@ -461,7 +520,7 @@ mod tests {
 
         let stt = LocalWhisperStt::from_file(&model_path).expect("load whisper");
         let transcript = stt
-            .transcribe(&samples, Some("Hey Igris. Igris."), false)
+            .transcribe(&samples, None, false)
             .expect("transcribe");
         println!("Live whisper transcript: {transcript:?}");
 

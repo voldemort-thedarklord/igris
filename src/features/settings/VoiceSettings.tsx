@@ -461,7 +461,7 @@ export function VoiceSettings() {
           <input
             type="range"
             min={0.005}
-            max={0.06}
+            max={0.1}
             step={0.002}
             value={config.vad_threshold}
             onChange={(e) =>
@@ -469,6 +469,9 @@ export function VoiceSettings() {
             }
             className="w-full accent-[#7C9CFF]"
           />
+          <p className="mt-1 text-[11px] text-muted">
+            Higher = less sensitive to background noise
+          </p>
         </div>
       </div>
     </section>

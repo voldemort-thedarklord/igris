@@ -11,7 +11,8 @@ use crate::voice::tts::play_wake_chime;
 use crate::voice::wakeword::{detect_wake_word, detect_wake_word_strict, is_stop_only_command};
 use crate::voice::{VoiceConfig, VoiceEvent, VoiceState};
 
-const WAKE_PROMPT: &str = "Hey Igris. Igris.";
+const MIN_WAKE_SEGMENT_SAMPLES: usize = 4_800; // 300ms @ 16kHz
+const WAKE_COOLDOWN_MS: u64 = 1_200;
 const BARGE_WINDOW_SAMPLES: usize = 35_200; // 2.2s @ 16kHz
 const BARGE_STEP_SAMPLES: usize = 11_200; // check every 0.7s during TTS
 
@@ -120,6 +121,7 @@ fn run_voice_worker(
     let mut mode = VoiceState::Disabled;
     let mut vad = VadDetector::new(cfg.vad_threshold, 700, 3500);
     let mut cmd_deadline: Option<Instant> = None;
+    let mut wake_cooldown_until: Option<Instant> = None;
     let mut barge_buf: VecDeque<f32> = VecDeque::with_capacity(BARGE_WINDOW_SAMPLES);
     let mut barge_since_check: usize = 0;
 
@@ -257,6 +259,8 @@ fn run_voice_worker(
                         if cfg.wake_enabled {
                             vad.set_limits(cfg.vad_threshold, 700, 3500);
                             vad.reset();
+                            wake_cooldown_until =
+                                Some(Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS));
                             mode = VoiceState::ListeningWakeWord;
                         } else {
                             mic = None;
@@ -274,7 +278,10 @@ fn run_voice_worker(
                     } else if mode != VoiceState::ListeningCommand {
                         barge_buf.clear();
                         barge_since_check = 0;
+                        vad.reset();
                         if cfg.wake_enabled {
+                            wake_cooldown_until =
+                                Some(Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS));
                             mode = VoiceState::ListeningWakeWord;
                         } else {
                             mode = VoiceState::Disabled;
@@ -302,7 +309,7 @@ fn run_voice_worker(
                         if barge_since_check >= BARGE_STEP_SAMPLES && barge_buf.len() >= 9_600 {
                             barge_since_check = 0;
                             let window: Vec<f32> = barge_buf.iter().copied().collect();
-                            if frame_rms(&window) >= cfg.vad_threshold {
+                            if frame_rms(&window) >= cfg.vad_threshold.max(0.03) {
                                 if let Ok(rec) = ensure_recognizer(&cfg.whisper_model, &mut recognizer) {
                                     if process_barge_in_window(
                                         rec.as_ref(),
@@ -316,6 +323,9 @@ fn run_voice_worker(
                                         &sink,
                                     ) {
                                         barge_buf.clear();
+                                        wake_cooldown_until = Some(
+                                            Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS),
+                                        );
                                     }
                                 }
                             }
@@ -326,12 +336,19 @@ fn run_voice_worker(
                         barge_buf.clear();
                         barge_since_check = 0;
                     }
+                    if mode == VoiceState::ListeningWakeWord {
+                        if wake_cooldown_until.is_some_and(|t| Instant::now() < t) {
+                            vad.reset();
+                            continue;
+                        }
+                        wake_cooldown_until = None;
+                    }
                     let (outcome, maybe_seg) = vad.push_chunk(&chunk);
                     if outcome == VadOutcome::SegmentComplete {
                         if let Some(seg) = maybe_seg {
                             if let Ok(rec) = ensure_recognizer(&cfg.whisper_model, &mut recognizer) {
                                 if mode == VoiceState::ListeningWakeWord {
-                                    process_wake_segment(
+                                    if process_wake_segment(
                                         rec.as_ref(),
                                         &seg,
                                         &cfg,
@@ -340,7 +357,11 @@ fn run_voice_worker(
                                         &mut cmd_deadline,
                                         &state_lock,
                                         &sink,
-                                    );
+                                    ) {
+                                        wake_cooldown_until = Some(
+                                            Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS),
+                                        );
+                                    }
                                 } else if mode == VoiceState::ListeningCommand {
                                     handle_command_segment(
                                         rec.as_ref(),
@@ -353,6 +374,9 @@ fn run_voice_worker(
                                     if cfg.wake_enabled {
                                         vad.set_limits(cfg.vad_threshold, 700, 3500);
                                         vad.reset();
+                                        wake_cooldown_until = Some(
+                                            Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS),
+                                        );
                                         mode = VoiceState::ListeningWakeWord;
                                     } else {
                                         mic = None;
@@ -382,6 +406,9 @@ fn run_voice_worker(
                                 if cfg.wake_enabled {
                                     vad.set_limits(cfg.vad_threshold, 700, 3500);
                                     vad.reset();
+                                    wake_cooldown_until = Some(
+                                        Instant::now() + Duration::from_millis(WAKE_COOLDOWN_MS),
+                                    );
                                     mode = VoiceState::ListeningWakeWord;
                                 } else {
                                     mic = None;
@@ -507,7 +534,10 @@ pub fn process_barge_in_window(
     speaking: &Arc<AtomicBool>,
     sink: &VoiceEventSink,
 ) -> bool {
-    let Ok(transcript) = rec.transcribe(window, Some(WAKE_PROMPT), true) else {
+    if window.len() < MIN_WAKE_SEGMENT_SAMPLES || frame_rms(window) < cfg.vad_threshold.max(0.03) {
+        return false;
+    }
+    let Ok(transcript) = rec.transcribe(window, None, true) else {
         return false;
     };
     let m = detect_wake_word_strict(&transcript, &cfg.wake_word);
@@ -571,13 +601,16 @@ pub fn process_wake_segment(
     cmd_deadline: &mut Option<Instant>,
     state_lock: &Arc<Mutex<VoiceState>>,
     sink: &VoiceEventSink,
-) {
-    let Ok(transcript) = rec.transcribe(seg, Some(WAKE_PROMPT), true) else {
-        return;
+) -> bool {
+    if seg.len() < MIN_WAKE_SEGMENT_SAMPLES || frame_rms(seg) < cfg.vad_threshold * 0.75 {
+        return false;
+    }
+    let Ok(transcript) = rec.transcribe(seg, None, true) else {
+        return false;
     };
     let m = detect_wake_word(&transcript, &cfg.wake_word);
     if !m.triggered {
-        return;
+        return false;
     }
 
     play_wake_chime();
@@ -605,7 +638,7 @@ pub fn process_wake_segment(
             vad.reset();
             *mode = VoiceState::ListeningWakeWord;
             set_state(state_lock, sink, *mode, None);
-            return;
+            return true;
         }
     }
 
@@ -614,6 +647,7 @@ pub fn process_wake_segment(
     *cmd_deadline = Some(Instant::now() + Duration::from_secs(16));
     *mode = VoiceState::ListeningCommand;
     set_state(state_lock, sink, *mode, None);
+    true
 }
 
 pub fn handle_command_segment(
@@ -624,7 +658,7 @@ pub fn handle_command_segment(
     sink: &VoiceEventSink,
 ) {
     set_state(state_lock, sink, VoiceState::Transcribing, None);
-    match rec.transcribe(seg, Some(WAKE_PROMPT), false) {
+    match rec.transcribe(seg, None, false) {
         Ok(raw) => {
             let clean = crate::voice::wakeword::normalize_transcript(&raw);
             if !clean.is_empty() {
@@ -686,7 +720,7 @@ mod tests {
             ])),
         };
         let cfg = VoiceConfig::default();
-        let mut vad = VadDetector::new(0.015, 700, 3500);
+        let mut vad = VadDetector::new(0.025, 700, 3500);
         let mut mode = VoiceState::ListeningWakeWord;
         let mut deadline = None;
         let state_lock = Arc::new(Mutex::new(mode));
@@ -697,16 +731,16 @@ mod tests {
         });
 
         // 1) Single-breath wake + trailing command emits command immediately and stays in wake mode
-        process_wake_segment(
+        assert!(process_wake_segment(
             &rec,
-            &[0.1; 1600],
+            &[0.1; 8_000],
             &cfg,
             &mut vad,
             &mut mode,
             &mut deadline,
             &state_lock,
             &sink,
-        );
+        ));
         assert_eq!(mode, VoiceState::ListeningWakeWord);
         assert!(events
             .lock()
@@ -717,18 +751,18 @@ mod tests {
 
         // 2) Bare wake word transitions to ListeningCommand, then command segment transcribes
         events.lock().unwrap().clear();
-        process_wake_segment(
+        assert!(process_wake_segment(
             &rec,
-            &[0.1; 1600],
+            &[0.1; 8_000],
             &cfg,
             &mut vad,
             &mut mode,
             &mut deadline,
             &state_lock,
             &sink,
-        );
+        ));
         assert_eq!(mode, VoiceState::ListeningCommand);
-        handle_command_segment(&rec, &[0.1; 1600], &cfg, &state_lock, &sink);
+        handle_command_segment(&rec, &[0.1; 8_000], &cfg, &state_lock, &sink);
         assert!(events
             .lock()
             .unwrap()
@@ -747,7 +781,7 @@ mod tests {
             ])),
         };
         let cfg = VoiceConfig::default();
-        let mut vad = VadDetector::new(0.015, 700, 3500);
+        let mut vad = VadDetector::new(0.025, 700, 3500);
         let mut mode = VoiceState::ListeningWakeWord;
         let mut deadline = None;
         let state_lock = Arc::new(Mutex::new(mode));
@@ -761,7 +795,7 @@ mod tests {
         // 1) Self-echo containing bare "Igris" must NOT interrupt TTS
         assert!(!process_barge_in_window(
             &rec,
-            &[0.1; 1600],
+            &[0.1; 8_000],
             &cfg,
             &mut vad,
             &mut mode,
@@ -775,7 +809,7 @@ mod tests {
         // 2) User saying "Hey Igris" stops TTS and enters ListeningCommand
         assert!(process_barge_in_window(
             &rec,
-            &[0.1; 1600],
+            &[0.1; 8_000],
             &cfg,
             &mut vad,
             &mut mode,
@@ -797,7 +831,7 @@ mod tests {
         speaking.store(true, Ordering::SeqCst);
         assert!(process_barge_in_window(
             &rec,
-            &[0.1; 1600],
+            &[0.1; 8_000],
             &cfg,
             &mut vad,
             &mut mode,
@@ -813,5 +847,77 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e.kind == "command_transcribed"));
+    }
+
+    #[test]
+    fn wake_segment_skips_short_or_quiet_noise_and_uses_no_initial_prompt() {
+        struct RecordingRecognizer {
+            calls: Mutex<Vec<Option<String>>>,
+        }
+        impl SpeechRecognizer for RecordingRecognizer {
+            fn transcribe(
+                &self,
+                _pcm_16k: &[f32],
+                initial_prompt: Option<&str>,
+                _single_segment: bool,
+            ) -> AppResult<String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(initial_prompt.map(str::to_string));
+                Ok("Hey Igris".to_string())
+            }
+        }
+
+        let rec = RecordingRecognizer {
+            calls: Mutex::new(Vec::new()),
+        };
+        let cfg = VoiceConfig::default();
+        let mut vad = VadDetector::new(0.025, 700, 3500);
+        let mut mode = VoiceState::ListeningWakeWord;
+        let mut deadline = None;
+        let state_lock = Arc::new(Mutex::new(mode));
+        let events = Arc::new(Mutex::new(Vec::<VoiceEvent>::new()));
+        let events_c = events.clone();
+        let sink: VoiceEventSink = Arc::new(move |ev| {
+            events_c.lock().unwrap().push(ev);
+        });
+
+        // Too short (< 300ms): must not call Whisper
+        assert!(!process_wake_segment(
+            &rec,
+            &[0.1; 1_600],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &sink,
+        ));
+        // Too quiet (< vad_threshold * 0.75): must not call Whisper
+        assert!(!process_wake_segment(
+            &rec,
+            &[0.005; 8_000],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &sink,
+        ));
+        assert!(rec.calls.lock().unwrap().is_empty());
+
+        // Real voiced speech invokes Whisper WITHOUT initial_prompt
+        assert!(process_wake_segment(
+            &rec,
+            &[0.1; 8_000],
+            &cfg,
+            &mut vad,
+            &mut mode,
+            &mut deadline,
+            &state_lock,
+            &sink,
+        ));
+        assert_eq!(rec.calls.lock().unwrap().as_slice(), &[None]);
     }
 }

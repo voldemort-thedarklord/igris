@@ -79,8 +79,10 @@ pub struct VadDetector {
     noise_floor: f32,
     in_speech: bool,
     onset_samples: usize,
+    voiced_samples: usize,
     silence_samples: usize,
     min_onset_samples: usize,
+    min_voiced_samples: usize,
     end_silence_samples: usize,
     max_segment_samples: usize,
     pre_roll: Vec<f32>,
@@ -96,8 +98,10 @@ impl VadDetector {
             noise_floor: 0.005,
             in_speech: false,
             onset_samples: 0,
+            voiced_samples: 0,
             silence_samples: 0,
-            min_onset_samples: (sr * 80) / 1000, // 80ms
+            min_onset_samples: (sr * 160) / 1000,   // 160ms sustained voice onset
+            min_voiced_samples: (sr * 240) / 1000,  // 240ms total voiced audio required
             end_silence_samples: (sr * end_silence_ms as usize) / 1000,
             max_segment_samples: (sr * max_segment_ms as usize) / 1000,
             pre_roll: Vec::new(),
@@ -116,6 +120,7 @@ impl VadDetector {
     pub fn reset(&mut self) {
         self.in_speech = false;
         self.onset_samples = 0;
+        self.voiced_samples = 0;
         self.silence_samples = 0;
         self.pre_roll.clear();
         self.buffer.clear();
@@ -134,7 +139,7 @@ impl VadDetector {
         }
 
         let rms = frame_rms(samples_16k);
-        let active_thresh = self.threshold.max(self.noise_floor * 2.2);
+        let active_thresh = self.threshold.max(self.noise_floor * 2.5);
         let is_voice = rms >= active_thresh;
 
         if !self.in_speech {
@@ -149,6 +154,7 @@ impl VadDetector {
             self.onset_samples += samples_16k.len();
             if self.onset_samples >= self.min_onset_samples {
                 self.in_speech = true;
+                self.voiced_samples = self.onset_samples;
                 self.silence_samples = 0;
                 self.buffer.clear();
                 self.buffer.extend_from_slice(&self.pre_roll);
@@ -160,6 +166,7 @@ impl VadDetector {
 
         self.buffer.extend_from_slice(samples_16k);
         if is_voice {
+            self.voiced_samples += samples_16k.len();
             self.silence_samples = 0;
         } else {
             self.silence_samples += samples_16k.len();
@@ -168,6 +175,10 @@ impl VadDetector {
         if self.silence_samples >= self.end_silence_samples
             || self.buffer.len() >= self.max_segment_samples
         {
+            if self.voiced_samples < self.min_voiced_samples {
+                self.reset();
+                return (VadOutcome::Silence, None);
+            }
             let seg = std::mem::take(&mut self.buffer);
             self.reset();
             return (VadOutcome::SegmentComplete, Some(seg));
@@ -323,8 +334,11 @@ mod tests {
         assert_eq!(out1, VadOutcome::Silence);
         assert!(seg1.is_none());
 
+        // 300ms sustained speech passes 160ms onset and 240ms min voiced duration
+        assert_eq!(vad.push_chunk(&speech).0, VadOutcome::Silence);
         let (out2, _) = vad.push_chunk(&speech);
         assert_eq!(out2, VadOutcome::SpeechOngoing);
+        assert_eq!(vad.push_chunk(&speech).0, VadOutcome::SpeechOngoing);
 
         // Push 500ms of silence -> completes segment
         let mut final_seg = None;
@@ -337,5 +351,22 @@ mod tests {
         }
         assert!(final_seg.is_some());
         assert!(final_seg.unwrap().len() >= 8000);
+    }
+
+    #[test]
+    fn vad_rejects_brief_click_impulse_noise() {
+        let mut vad = VadDetector::new(0.02, 500, 5000);
+        let silence = vec![0.0f32; 1600]; // 100ms
+        let impulse = vec![0.15f32; 1600]; // 100ms click/tap
+
+        let (out, seg) = vad.push_chunk(&impulse);
+        assert_eq!(out, VadOutcome::Silence);
+        assert!(seg.is_none());
+
+        for _ in 0..8 {
+            let (o, s) = vad.push_chunk(&silence);
+            assert_eq!(o, VadOutcome::Silence);
+            assert!(s.is_none());
+        }
     }
 }

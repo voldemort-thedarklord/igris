@@ -18,7 +18,7 @@ fn default_true() -> bool {
 }
 
 fn default_vad_threshold() -> f32 {
-    0.015
+    0.025
 }
 
 fn default_whisper_model() -> String {

@@ -7,7 +7,7 @@ pub struct WakeWordMatch {
     pub trailing_command: Option<String>,
 }
 
-const GREETINGS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "hello"];
+const GREETINGS: &[&str] = &["hey", "hay", "hi", "ok", "okay"];
 
 /// Exact and common Whisper phonetic spellings of "igris" (when paired with a greeting or standalone).
 const STRICT_NAME_VARIANTS: &[&str] = &[
@@ -16,8 +16,8 @@ const STRICT_NAME_VARIANTS: &[&str] = &[
 
 /// Broader phonetic variants accepted ONLY immediately following a greeting token ("hey <x>").
 const GREETING_PAIR_VARIANTS: &[&str] = &[
-    "igris", "igres", "egris", "igras", "igrys", "aigris", "eegris", "igress", "igrus", "iris",
-    "egress", "igor", "agree", "ingress", "eagles",
+    "igris", "igres", "egris", "igras", "igrys", "aigris", "eegris", "igress", "igrus", "igriss",
+    "iris", "egress", "idris",
 ];
 
 /// Normalizes a Whisper transcript: removes bracketed noise tags like `[BLANK_AUDIO]`,
@@ -70,13 +70,16 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 fn is_name_token(token: &str, custom_name: &str, with_greeting: bool) -> bool {
-    if token == custom_name || STRICT_NAME_VARIANTS.contains(&token) {
+    if token == custom_name {
+        return true;
+    }
+    if custom_name == "igris" && STRICT_NAME_VARIANTS.contains(&token) {
         return true;
     }
     if levenshtein(token, custom_name) <= 1 && token.len() >= 5 {
         return true;
     }
-    if with_greeting && GREETING_PAIR_VARIANTS.contains(&token) {
+    if with_greeting && custom_name == "igris" && GREETING_PAIR_VARIANTS.contains(&token) {
         return true;
     }
     false
@@ -164,8 +167,8 @@ fn detect_wake_word_inner(
         }
     }
 
-    // 3) Standalone strict "igris" (disabled during TTS barge-in)
-    if allow_bare_name {
+    // 3) Standalone single-word wake only when a 1-word wake phrase is explicitly configured
+    if allow_bare_name && wake_words.len() == 1 {
         for (idx, &w) in words.iter().enumerate() {
             if is_name_token(w, custom_name, false) {
                 let tail = words[idx + 1..].join(" ");
@@ -198,8 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn detects_standalone_and_fuzzy_whisper_variants() {
-        assert!(detect_wake_word("Igris!", "hey igris").triggered);
+    fn detects_greeting_paired_and_fuzzy_whisper_variants() {
+        assert!(!detect_wake_word("Igris!", "hey igris").triggered);
+        assert!(detect_wake_word("Igris!", "igris").triggered);
+        assert!(detect_wake_word("Hey Igris", "hey igris").triggered);
         assert!(detect_wake_word("Hey Egris, open my calendar", "hey igris").triggered);
         // "Hey Iris" is accepted when paired with greeting because Whisper often maps Igris -> Iris
         let m = detect_wake_word("Hey Iris check my mail", "hey igris");
@@ -212,6 +217,10 @@ mod tests {
         assert!(!detect_wake_word("[BLANK_AUDIO] (music)", "hey igris").triggered);
         assert!(!detect_wake_word("The iris flower is purple.", "hey igris").triggered);
         assert!(!detect_wake_word("I agree with that plan.", "hey igris").triggered);
+        assert!(!detect_wake_word("Okay agree", "hey igris").triggered);
+        assert!(!detect_wake_word("Hey eagles", "hey igris").triggered);
+        assert!(!detect_wake_word("Hello Igor", "hey igris").triggered);
+        assert!(!detect_wake_word("Hey Igris", "computer").triggered);
     }
 
     #[test]
