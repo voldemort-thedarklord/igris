@@ -1,4 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
+#[cfg(not(target_os = "windows"))]
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -10,10 +13,20 @@ use crate::error::{AppError, AppResult};
 use crate::integrations::apps::{detect_installed_apps, list_all_apps, spawn_detached};
 use crate::integrations::SpotifyStatus;
 
+const SPOTIFY_HTTP_USER_AGENT: &str = "IgrisDesktop/0.1 (local desktop assistant)";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotifyUriTarget {
     pub uri: String,
     pub is_direct_item: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpotifyTarget {
+    pub uri: String,
+    pub is_direct_item: bool,
+    pub resolved_title: Option<String>,
+    pub match_terms: Vec<String>,
 }
 
 /// Finds the installed Spotify desktop executable from custom apps, standard installs, or Snap/Flatpak.
@@ -115,6 +128,384 @@ pub fn build_spotify_desktop_uri(raw: &str) -> AppResult<SpotifyUriTarget> {
     Ok(SpotifyUriTarget {
         uri: format!("spotify:search:{}", percent_encode_spotify_search(trimmed)),
         is_direct_item: false,
+    })
+}
+
+/// Validates whether a Spotify ID has the canonical 22-character base62 format.
+pub fn is_valid_spotify_id(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Strips conversational filler (`play ...`, `... on spotify`) while keeping non-empty queries intact.
+pub fn clean_spotify_query(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut changed = false;
+        if let Some(rest) = lower.strip_prefix("play ") {
+            if !rest.trim().is_empty() {
+                current = current["play ".len()..].trim().to_string();
+                changed = true;
+            }
+        }
+        let lower_after = current.to_ascii_lowercase();
+        for suffix in [" on spotify", " in spotify", " spotify"] {
+            if let Some(prefix) = lower_after.strip_suffix(suffix) {
+                if !prefix.trim().is_empty() {
+                    let keep_len = current.len() - suffix.len();
+                    current = current[..keep_len].trim().to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+fn is_supported_spotify_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "track" | "album" | "playlist" | "artist" | "episode" | "show"
+    )
+}
+
+/// Parses `spotify:<kind>:<id>` when `<kind>` is a supported Spotify resource and `<id>` is 22-char base62.
+pub fn extract_spotify_uri_parts(uri: &str) -> Option<(String, String)> {
+    let mut parts = uri.trim().splitn(3, ':');
+    let scheme = parts.next()?;
+    let kind = parts.next()?.to_ascii_lowercase();
+    let id = parts.next()?.trim();
+    if !scheme.eq_ignore_ascii_case("spotify") {
+        return None;
+    }
+    if !is_supported_spotify_kind(&kind) || !is_valid_spotify_id(id) {
+        return None;
+    }
+    Some((kind, id.to_string()))
+}
+
+fn tokenize_alphanumeric_lower(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for part in text.split(|c: char| !c.is_alphanumeric()) {
+        let lower = part.to_ascii_lowercase();
+        if lower.len() >= 2 && !tokens.contains(&lower) {
+            tokens.push(lower);
+        }
+    }
+    tokens
+}
+
+fn significant_spotify_tokens(text: &str) -> Vec<String> {
+    const STOP_WORDS: &[&str] = &[
+        "the", "by", "on", "in", "of", "and", "feat", "ft", "song", "track", "spotify",
+    ];
+    let raw = tokenize_alphanumeric_lower(text);
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| !STOP_WORDS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        raw
+    } else {
+        filtered
+    }
+}
+
+/// Counts how many unique significant query tokens appear in `candidate_text`.
+pub fn score_query_title_match(query: &str, candidate_text: &str) -> usize {
+    let q_tokens = significant_spotify_tokens(query);
+    let c_tokens = tokenize_alphanumeric_lower(candidate_text);
+    q_tokens
+        .iter()
+        .filter(|qt| c_tokens.iter().any(|ct| ct == *qt))
+        .count()
+}
+
+/// Picks the highest-scoring candidate in Wikidata search results that carries a valid `P2207` Spotify track ID.
+pub fn select_best_wikidata_track(
+    query: &str,
+    search_qids: &[String],
+    entities: &Value,
+) -> Option<(String, String)> {
+    let cleaned = clean_spotify_query(query).to_ascii_lowercase();
+    let sig_tokens = significant_spotify_tokens(query);
+    let min_required = if sig_tokens.len() >= 2 {
+        sig_tokens.len().div_ceil(2)
+    } else {
+        1
+    };
+
+    let mut best: Option<(usize, usize, String, String)> = None;
+    for (idx, qid) in search_qids.iter().enumerate() {
+        let Some(entity) = entities.get(qid) else {
+            continue;
+        };
+        let claims = match entity
+            .get("claims")
+            .and_then(|c| c.get("P2207"))
+            .and_then(|arr| arr.as_array())
+        {
+            Some(arr) => arr,
+            None => continue,
+        };
+        let track_id = claims.iter().find_map(|claim| {
+            claim
+                .get("mainsnak")
+                .and_then(|m| m.get("datavalue"))
+                .and_then(|d| d.get("value"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| is_valid_spotify_id(id))
+                .map(str::to_string)
+        });
+        let Some(track_id) = track_id else {
+            continue;
+        };
+
+        let label = entity
+            .get("labels")
+            .and_then(|l| l.get("en"))
+            .and_then(|en| en.get("value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let desc = entity
+            .get("descriptions")
+            .and_then(|d| d.get("en"))
+            .and_then(|en| en.get("value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let combined = format!("{label} {desc}");
+        let score = score_query_title_match(query, &combined);
+        let label_lower = label.to_ascii_lowercase();
+        let exact_label_substring =
+            cleaned.len() >= 3 && !label_lower.is_empty() && label_lower.contains(&cleaned);
+
+        if score == 0 || (score < min_required && !exact_label_substring) {
+            continue;
+        }
+
+        let desc_lower = desc.to_ascii_lowercase();
+        let rank_bonus = usize::from(exact_label_substring) * 2
+            + usize::from(desc_lower.contains("song") || desc_lower.contains("single"));
+        let weighted_score = score * 10 + rank_bonus;
+        let display_label = if label.is_empty() {
+            qid.clone()
+        } else {
+            label
+        };
+
+        let replace = match &best {
+            None => true,
+            Some((best_score, best_idx, _, _)) => {
+                weighted_score > *best_score
+                    || (weighted_score == *best_score && idx < *best_idx)
+            }
+        };
+        if replace {
+            best = Some((weighted_score, idx, track_id, display_label));
+        }
+    }
+
+    best.map(|(_, _, track_id, label)| (track_id, label))
+}
+
+async fn verify_spotify_oembed(
+    client: &reqwest::Client,
+    kind: &str,
+    id: &str,
+) -> Option<Result<String, AppError>> {
+    let target_url = format!("https://open.spotify.com/{kind}/{id}");
+    let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
+    let oembed_url = format!("https://open.spotify.com/oembed?url={encoded}");
+    let resp = client
+        .get(&oembed_url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status().as_u16();
+    match status {
+        200 => {
+            let title = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("title")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .unwrap_or_default();
+            Some(Ok(title))
+        }
+        400 | 404 => Some(Err(AppError::validation(format!(
+            "Spotify {kind} ID '{id}' does not exist on Spotify. Pass the plain song and artist name instead of inventing a Spotify URI."
+        )))),
+        _ => None,
+    }
+}
+
+async fn resolve_track_via_wikidata(
+    client: &reqwest::Client,
+    query: &str,
+) -> Option<(String, String)> {
+    let srsearch_raw = format!("{query} haswbstatement:P2207");
+    let srsearch = percent_encode_spotify_search(&srsearch_raw);
+    let search_url = format!(
+        "https://www.wikidata.org/w/api.php?action=query&list=search&srsearch={srsearch}&srlimit=5&format=json"
+    );
+    let search_resp = client
+        .get(&search_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !search_resp.status().is_success() {
+        return None;
+    }
+    let search_json: Value = search_resp.json().await.ok()?;
+    let qids: Vec<String> = search_json
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+    if qids.is_empty() {
+        return None;
+    }
+
+    let ids_param = percent_encode_spotify_search(&qids.join("|"));
+    let entities_url = format!(
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={ids_param}&props=labels|descriptions|claims&languages=en&format=json"
+    );
+    let ent_resp = client
+        .get(&entities_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !ent_resp.status().is_success() {
+        return None;
+    }
+    let ent_json: Value = ent_resp.json().await.ok()?;
+    let entities = ent_json.get("entities")?;
+    let (track_id, label) = select_best_wikidata_track(query, &qids, entities)?;
+
+    // Confirm the resolved Spotify track ID is real and matches the requested title.
+    let oembed_title = match verify_spotify_oembed(client, "track", &track_id).await {
+        Some(Ok(t)) => t,
+        Some(Err(_)) | None => return None,
+    };
+    let combined = format!("{label} {oembed_title}");
+    if score_query_title_match(query, &combined) == 0 {
+        return None;
+    }
+    let display_title = if !oembed_title.is_empty() {
+        oembed_title
+    } else {
+        label
+    };
+    Some((track_id, display_title))
+}
+
+/// Resolves a Spotify query, URI, or URL and validates IDs / upgrades plain-text songs when resolvable.
+pub async fn resolve_spotify_target(raw_query: &str) -> AppResult<ResolvedSpotifyTarget> {
+    let target = build_spotify_desktop_uri(raw_query)?;
+    let cleaned = clean_spotify_query(raw_query);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .user_agent(SPOTIFY_HTTP_USER_AGENT)
+        .build()
+        .ok();
+
+    let mut uri = target.uri;
+    let mut is_direct_item = target.is_direct_item;
+    let mut resolved_title: Option<String> = None;
+
+    if is_direct_item {
+        let lower_uri = uri.to_ascii_lowercase();
+        let is_resource_uri = [
+            "spotify:track:",
+            "spotify:album:",
+            "spotify:playlist:",
+            "spotify:artist:",
+            "spotify:episode:",
+            "spotify:show:",
+        ]
+        .iter()
+        .any(|p| lower_uri.starts_with(p));
+
+        if let Some((kind, id)) = extract_spotify_uri_parts(&uri) {
+            if let Some(ref http) = client {
+                if let Some(res) = verify_spotify_oembed(http, &kind, &id).await {
+                    let title = res?;
+                    if !title.is_empty() {
+                        resolved_title = Some(title);
+                    }
+                }
+            }
+        } else if is_resource_uri {
+            return Err(AppError::validation(
+                "Invalid Spotify URI ID. Pass the plain song and artist name instead of inventing a Spotify URI.",
+            ));
+        }
+    } else {
+        let search_text = if cleaned.is_empty() {
+            raw_query.trim().to_string()
+        } else {
+            cleaned.clone()
+        };
+        uri = format!(
+            "spotify:search:{}",
+            percent_encode_spotify_search(&search_text)
+        );
+        if let Some(ref http) = client {
+            if let Some((track_id, title)) = resolve_track_via_wikidata(http, &search_text).await {
+                uri = format!("spotify:track:{track_id}");
+                is_direct_item = true;
+                resolved_title = Some(title);
+            }
+        }
+    }
+
+    let mut match_terms = Vec::new();
+    if let Some(ref title) = resolved_title {
+        for t in significant_spotify_tokens(title) {
+            if !match_terms.contains(&t) {
+                match_terms.push(t);
+            }
+        }
+    }
+    for t in significant_spotify_tokens(&cleaned) {
+        if !match_terms.contains(&t) {
+            match_terms.push(t);
+        }
+    }
+    match_terms.truncate(6);
+
+    Ok(ResolvedSpotifyTarget {
+        uri,
+        is_direct_item,
+        resolved_title,
+        match_terms,
     })
 }
 
@@ -455,11 +846,345 @@ fn launch_local_spotify(db: Option<&Database>, uri_or_empty: Option<&str>) -> Ap
     }
 }
 
+fn sanitize_ps_single_quoted(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(*c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .replace('\'', "''")
+}
+
+/// Builds a PowerShell script that opens a Spotify URI on Windows and clicks the main-content Play button via UI Automation.
+pub fn build_windows_play_query_script(
+    uri: &str,
+    match_terms: &[String],
+    is_direct_item: bool,
+) -> String {
+    let escaped_uri = sanitize_ps_single_quoted(uri);
+    let ps_terms: Vec<String> = match_terms
+        .iter()
+        .map(|t| sanitize_ps_single_quoted(&t.trim().to_ascii_lowercase()))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("'{t}'"))
+        .collect();
+    let terms_array = if ps_terms.is_empty() {
+        "@()".to_string()
+    } else {
+        format!("@({})", ps_terms.join(", "))
+    };
+    let direct_flag = if is_direct_item { "$true" } else { "$false" };
+
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Igris {{
+    public static class SpotifyWin {{
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    }}
+}}
+'@
+
+function Get-SpotifyProc {{
+    Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne [IntPtr]::Zero }} | Select-Object -First 1
+}}
+function Is-IdleTitle([string]$t) {{
+    if ([string]::IsNullOrWhiteSpace($t)) {{ return $true }}
+    return @('Spotify', 'Spotify Free', 'Spotify Premium') -contains $t.Trim()
+}}
+function Has-NewPlayback([string]$nowTitle, [string]$beforeTitle) {{
+    return (-not (Is-IdleTitle $nowTitle)) -and ($nowTitle.Trim() -ne $beforeTitle.Trim())
+}}
+
+$terms = {terms_array}
+$isDirect = {direct_flag}
+$beforeProc = Get-SpotifyProc
+$wasRunning = $null -ne $beforeProc
+$beforeTitle = if ($beforeProc) {{ [string]$beforeProc.MainWindowTitle }} else {{ '' }}
+
+Start-Process '{escaped_uri}'
+
+$proc = $null
+for ($i = 0; $i -lt 20; $i++) {{
+    $proc = Get-SpotifyProc
+    if ($proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) {{ break }}
+    Start-Sleep -Milliseconds 400
+}}
+if (-not $proc -or $proc.MainWindowHandle -eq [IntPtr]::Zero) {{
+    [Console]::Error.WriteLine('Spotify window did not appear.')
+    exit 1
+}}
+$hwnd = $proc.MainWindowHandle
+if ([Igris.SpotifyWin]::IsIconic($hwnd)) {{
+    [Igris.SpotifyWin]::ShowWindow($hwnd, 9) | Out-Null
+}}
+Start-Sleep -Milliseconds $(if ($wasRunning) {{ 1200 }} else {{ 2400 }})
+
+$proc = Get-SpotifyProc
+$nowTitle = if ($proc) {{ [string]$proc.MainWindowTitle }} else {{ '' }}
+if (Has-NewPlayback $nowTitle $beforeTitle) {{
+    Write-Output "PLAYING||$nowTitle"
+    exit 0
+}}
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$btnCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+)
+
+for ($attempt = 0; $attempt -lt 12; $attempt++) {{
+    $proc = Get-SpotifyProc
+    if ($proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) {{ $hwnd = $proc.MainWindowHandle }}
+    $nowTitle = if ($proc) {{ [string]$proc.MainWindowTitle }} else {{ '' }}
+    if (Has-NewPlayback $nowTitle $beforeTitle) {{
+        Write-Output "PLAYING||$nowTitle"
+        exit 0
+    }}
+
+    try {{
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root) {{
+            $rect = New-Object Igris.SpotifyWin+RECT
+            $gotRect = [Igris.SpotifyWin]::GetWindowRect($hwnd, [ref]$rect)
+            if ($gotRect) {{
+                $winLeft = [double]$rect.Left
+                $winTop = [double]$rect.Top
+                $winBottom = [double]$rect.Bottom
+            }} else {{
+                $wr = $root.Current.BoundingRectangle
+                $winLeft = $wr.Left
+                $winTop = $wr.Top
+                $winBottom = $wr.Bottom
+            }}
+
+            $buttons = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+            $best = $null
+            $bestScore = -1
+            $bestTop = [double]::MaxValue
+            $bestName = ''
+
+            foreach ($b in $buttons) {{
+                try {{
+                    if (-not $b.Current.IsEnabled -or $b.Current.IsOffscreen) {{ continue }}
+                    $r = $b.Current.BoundingRectangle
+                    if ([double]::IsInfinity($r.Left) -or [double]::IsNaN($r.Left) -or $r.Width -le 0 -or $r.Height -le 0) {{ continue }}
+                    # Exclude top titlebar, left sidebar, and bottom Now Playing player bar (winBottom - 130).
+                    if ($r.Top -le ($winTop + 40) -or $r.Top -ge ($winBottom - 130) -or $r.Left -le ($winLeft + 140)) {{ continue }}
+
+                    $n = ([string]$b.Current.Name).Trim()
+                    if ([string]::IsNullOrEmpty($n)) {{ continue }}
+                    if ($n -notmatch '(?i)^Play($|\s)') {{ continue }}
+                    if ($n -match '(?i)(Play next|Play previous|Play queue|Shuffle|Repeat)') {{ continue }}
+
+                    $low = $n.ToLowerInvariant()
+                    $termHits = 0
+                    foreach ($tm in $terms) {{
+                        if ($tm -and $low.Contains($tm)) {{ $termHits++ }}
+                    }}
+                    $score = if ($n -match '(?i)^Play\s+' -and $termHits -gt 0) {{
+                        300 + $termHits
+                    }} elseif ($isDirect -and $n -ieq 'Play') {{
+                        200
+                    }} elseif ($n -match '(?i)^Play\s+') {{
+                        200
+                    }} elseif ($n -ieq 'Play') {{
+                        100
+                    }} else {{
+                        continue
+                    }}
+
+                    if ($score -gt $bestScore -or ($score -eq $bestScore -and $r.Top -lt $bestTop)) {{
+                        $best = $b
+                        $bestScore = $score
+                        $bestTop = $r.Top
+                        $bestName = $n
+                    }}
+                }} catch {{}}
+            }}
+
+            if ($best) {{
+                $triggered = $false
+                try {{
+                    $pat = $null
+                    if ($best.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {{
+                        $pat.Invoke()
+                        $triggered = $true
+                    }}
+                }} catch {{}}
+                if (-not $triggered) {{
+                    try {{
+                        $tpat = $null
+                        if ($best.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tpat)) {{
+                            $tpat.Toggle()
+                            $triggered = $true
+                        }}
+                    }} catch {{}}
+                }}
+                if (-not $triggered) {{
+                    try {{
+                        [Igris.SpotifyWin]::SetForegroundWindow($hwnd) | Out-Null
+                        Start-Sleep -Milliseconds 120
+                        if ([Igris.SpotifyWin]::GetForegroundWindow() -eq $hwnd) {{
+                            $best.SetFocus()
+                            Start-Sleep -Milliseconds 120
+                            (New-Object -ComObject WScript.Shell).SendKeys('{{ENTER}}')
+                            $triggered = $true
+                        }}
+                    }} catch {{}}
+                }}
+
+                if ($triggered) {{
+                    for ($p = 0; $p -lt 4; $p++) {{
+                        Start-Sleep -Milliseconds 350
+                        $proc = Get-SpotifyProc
+                        $nowTitle = if ($proc) {{ [string]$proc.MainWindowTitle }} else {{ '' }}
+                        if (-not (Is-IdleTitle $nowTitle)) {{
+                            Write-Output "PLAYING||$nowTitle"
+                            exit 0
+                        }}
+                    }}
+                    Write-Output "INVOKED||$bestName||$nowTitle"
+                    exit 0
+                }}
+            }}
+        }}
+    }} catch {{}}
+    Start-Sleep -Milliseconds 450
+}}
+
+$proc = Get-SpotifyProc
+$nowTitle = if ($proc) {{ [string]$proc.MainWindowTitle }} else {{ '' }}
+Write-Output "OPENED||$nowTitle"
+exit 0
+"#
+    )
+}
+
+/// Parses `PLAYING||...`, `INVOKED||...||...`, or `OPENED||...` emitted by `build_windows_play_query_script`.
+pub fn parse_windows_play_result(raw: &str) -> (bool, String, Option<String>) {
+    let last_line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let non_empty = |s: &str| -> Option<String> {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    if let Some(title) = last_line.strip_prefix("PLAYING||") {
+        return (true, "uia_or_uri_playing".to_string(), non_empty(title));
+    }
+    if let Some(rest) = last_line.strip_prefix("INVOKED||") {
+        let title = rest
+            .split_once("||")
+            .and_then(|(_, t)| non_empty(t));
+        return (true, "uia_invoked".to_string(), title);
+    }
+    if let Some(title) = last_line.strip_prefix("OPENED||") {
+        return (false, "uri_opened_only".to_string(), non_empty(title));
+    }
+    (false, "unknown".to_string(), None)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn mpris_playback_status() -> Option<String> {
+    use std::process::Command;
+    let out = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.mpris.MediaPlayer2.spotify",
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.mpris.MediaPlayer2.Player",
+            "PlaybackStatus",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.contains("Playing") {
+        Some("Playing".to_string())
+    } else if text.contains("Paused") {
+        Some("Paused".to_string())
+    } else if text.contains("Stopped") {
+        Some("Stopped".to_string())
+    } else {
+        Some(text.trim().to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn mpris_open_uri(uri: &str) -> bool {
+    use std::process::Command;
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.mpris.MediaPlayer2.spotify",
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            "org.mpris.MediaPlayer2.Player.OpenUri",
+            uri,
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn mpris_call_player_method(method: &str) -> AppResult<std::process::Output> {
+    use std::process::Command;
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.mpris.MediaPlayer2.spotify",
+            "--object-path",
+            "/org/mpris/MediaPlayer2",
+            "--method",
+            method,
+        ])
+        .output()
+        .map_err(|e| AppError::io(format!("Failed to call Spotify MPRIS: {e}")))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn wait_for_mpris_ready(max_wait_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    loop {
+        if mpris_playback_status().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+}
+
 fn local_spotify_control(
     db: Option<&Database>,
     action: &str,
     query: Option<&str>,
     volume: Option<u8>,
+    resolved_target: Option<ResolvedSpotifyTarget>,
 ) -> AppResult<Value> {
     if action == "open" {
         launch_local_spotify(db, None)?;
@@ -479,67 +1204,199 @@ fn local_spotify_control(
                     "Provide 'query' (song, artist, album, Spotify URI, or open.spotify.com link).",
                 )
             })?;
-        let target = build_spotify_desktop_uri(q)?;
+        let resolved = match resolved_target {
+            Some(t) => t,
+            None => {
+                let target = build_spotify_desktop_uri(q)?;
+                let cleaned = clean_spotify_query(q);
+                ResolvedSpotifyTarget {
+                    uri: target.uri,
+                    is_direct_item: target.is_direct_item,
+                    resolved_title: None,
+                    match_terms: significant_spotify_tokens(&cleaned).into_iter().take(6).collect(),
+                }
+            }
+        };
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            use std::process::Command;
-            if target.is_direct_item {
-                let out = Command::new("gdbus")
-                    .args([
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.mpris.MediaPlayer2.spotify",
-                        "--object-path",
-                        "/org/mpris/MediaPlayer2",
-                        "--method",
-                        "org.mpris.MediaPlayer2.Player.OpenUri",
-                        &target.uri,
-                    ])
-                    .output();
-                if out.is_ok_and(|o| o.status.success()) {
+            if resolved.is_direct_item {
+                if mpris_playback_status().is_none() {
+                    let _ = launch_local_spotify(db, None);
+                    if wait_for_mpris_ready(10_000) {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+                if mpris_open_uri(&resolved.uri) {
+                    let mut playback_started = false;
+                    for attempt in 0..6 {
+                        std::thread::sleep(Duration::from_millis(400));
+                        if mpris_playback_status().as_deref() == Some("Playing") {
+                            playback_started = true;
+                            break;
+                        }
+                        if attempt == 1 || attempt == 3 {
+                            let _ = mpris_call_player_method("org.mpris.MediaPlayer2.Player.Play");
+                        }
+                    }
                     return Ok(json!({
                         "ok": true,
                         "mode": "local_desktop",
                         "action": "play_query",
                         "query": q,
-                        "uri": target.uri,
+                        "uri": resolved.uri,
                         "direct_play": true,
+                        "resolved_title": resolved.resolved_title,
+                        "playback_started": playback_started,
+                        "method": "linux_mpris_open_uri",
                     }));
                 }
+                launch_local_spotify(db, Some(&resolved.uri))?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "local_desktop",
+                    "action": "play_query",
+                    "query": q,
+                    "uri": resolved.uri,
+                    "direct_play": true,
+                    "resolved_title": resolved.resolved_title,
+                    "playback_started": false,
+                    "method": "linux_uri_launch",
+                }));
             }
+
+            launch_local_spotify(db, Some(&resolved.uri))?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "play_query",
+                "query": q,
+                "uri": resolved.uri,
+                "direct_play": false,
+                "resolved_title": resolved.resolved_title,
+                "playback_started": false,
+                "opened_search": true,
+                "method": "linux_search_open",
+                "note": "Opened Spotify search results. Provide a Spotify track link (or a track title indexed on Wikidata) for automatic background playback via MPRIS.",
+            }));
         }
 
         #[cfg(target_os = "macos")]
         {
             use std::process::Command;
-            if target.is_direct_item {
-                let escaped = target.uri.replace('\\', "\\\\").replace('"', "\\\"");
+            if resolved.is_direct_item {
+                if !local_spotify_status(db).app_running {
+                    launch_local_spotify(db, None)?;
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while Instant::now() < deadline {
+                        if local_spotify_status(db).app_running {
+                            std::thread::sleep(Duration::from_millis(500));
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
+                let escaped = resolved.uri.replace('\\', "\\\\").replace('"', "\\\"");
                 let script = format!("tell application \"Spotify\" to play track \"{escaped}\"");
                 let out = Command::new("osascript").args(["-e", &script]).output();
                 if out.is_ok_and(|o| o.status.success()) {
+                    std::thread::sleep(Duration::from_millis(450));
+                    let mut playing = local_spotify_status(db).is_playing;
+                    if !playing {
+                        let _ = Command::new("osascript")
+                            .args(["-e", "tell application \"Spotify\" to play"])
+                            .output();
+                        std::thread::sleep(Duration::from_millis(350));
+                        playing = local_spotify_status(db).is_playing;
+                    }
                     return Ok(json!({
                         "ok": true,
                         "mode": "local_desktop",
                         "action": "play_query",
                         "query": q,
-                        "uri": target.uri,
+                        "uri": resolved.uri,
                         "direct_play": true,
+                        "resolved_title": resolved.resolved_title,
+                        "playback_started": playing,
+                        "method": "macos_applescript_play_track",
+                    }));
+                }
+                launch_local_spotify(db, Some(&resolved.uri))?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "local_desktop",
+                    "action": "play_query",
+                    "query": q,
+                    "uri": resolved.uri,
+                    "direct_play": true,
+                    "resolved_title": resolved.resolved_title,
+                    "playback_started": false,
+                    "method": "macos_uri_launch",
+                }));
+            }
+
+            launch_local_spotify(db, Some(&resolved.uri))?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "local_desktop",
+                "action": "play_query",
+                "query": q,
+                "uri": resolved.uri,
+                "direct_play": false,
+                "resolved_title": resolved.resolved_title,
+                "playback_started": false,
+                "opened_search": true,
+                "method": "macos_search_open",
+            }));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+
+            let ps = build_windows_play_query_script(
+                &resolved.uri,
+                &resolved.match_terms,
+                resolved.is_direct_item,
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", &ps])
+                .creation_flags(0x08000000);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let (playback_started, method, now_playing) = parse_windows_play_result(&stdout);
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "local_desktop",
+                        "action": "play_query",
+                        "query": q,
+                        "uri": resolved.uri,
+                        "direct_play": resolved.is_direct_item,
+                        "resolved_title": resolved.resolved_title,
+                        "playback_started": playback_started,
+                        "method": method,
+                        "now_playing": now_playing,
+                    }));
+                }
+                _ => {
+                    launch_local_spotify(db, Some(&resolved.uri))?;
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "local_desktop",
+                        "action": "play_query",
+                        "query": q,
+                        "uri": resolved.uri,
+                        "direct_play": resolved.is_direct_item,
+                        "resolved_title": resolved.resolved_title,
+                        "playback_started": false,
+                        "method": "windows_uri_fallback",
+                        "now_playing": Value::Null,
                     }));
                 }
             }
         }
-
-        launch_local_spotify(db, Some(&target.uri))?;
-        return Ok(json!({
-            "ok": true,
-            "mode": "local_desktop",
-            "action": "play_query",
-            "query": q,
-            "uri": target.uri,
-            "direct_play": target.is_direct_item,
-        }));
     }
 
     if action == "volume" {
@@ -665,11 +1522,19 @@ fn local_spotify_control(
         if !out.status.success() {
             if action == "play" || action == "toggle" {
                 launch_local_spotify(db, None)?;
+                let playback_started = if action == "play" && wait_for_mpris_ready(8_000) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let _ = mpris_call_player_method("org.mpris.MediaPlayer2.Player.Play");
+                    mpris_playback_status().as_deref() == Some("Playing")
+                } else {
+                    false
+                };
                 return Ok(json!({
                     "ok": true,
                     "mode": "local_desktop",
                     "action": action,
                     "launched": true,
+                    "playback_started": playback_started,
                 }));
             }
             let err = String::from_utf8_lossy(&out.stderr);
@@ -827,9 +1692,29 @@ pub async fn control_spotify(
 ) -> AppResult<Value> {
     let action = validate_spotify_action(raw_action)?;
     let query_owned = query.map(|s| s.to_string());
+    let resolved_target = if action == "play_query" {
+        let q = query_owned
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::validation(
+                    "Provide 'query' (song, artist, album, Spotify URI, or open.spotify.com link).",
+                )
+            })?;
+        Some(resolve_spotify_target(q).await?)
+    } else {
+        None
+    };
     let db_c = db.clone();
     tokio::task::spawn_blocking(move || {
-        local_spotify_control(Some(&db_c), action, query_owned.as_deref(), volume)
+        local_spotify_control(
+            Some(&db_c),
+            action,
+            query_owned.as_deref(),
+            volume,
+            resolved_target,
+        )
     })
     .await
     .map_err(|e| AppError::internal(e.to_string()))?
@@ -873,7 +1758,7 @@ impl AgentTool for SpotifyControlTool {
         "spotify_control"
     }
     fn description(&self) -> &'static str {
-        "Control the installed Spotify desktop app directly (open, play, pause, toggle, next, previous, play_query with a song/artist name or spotify:/open.spotify.com link, volume 0-100)."
+        "Control the installed Spotify desktop app directly (open, play, pause, toggle, next, previous, play_query, volume 0-100). For play_query, pass the plain song and artist name instead of guessing Spotify IDs; it resolves tracks when possible and starts playback automatically."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1029,5 +1914,149 @@ mod tests {
         assert!(parsed.os_fs_access_enabled);
         assert_eq!(parsed.preferred_browser, "chrome");
         assert_eq!(parsed.default_code_editor, "vscode");
+    }
+
+    #[test]
+    fn validates_spotify_ids_and_extracts_uri_parts() {
+        assert!(is_valid_spotify_id("0VjIjW4GlUZAMYd2vXMi3b"));
+        assert!(!is_valid_spotify_id("short_id"));
+        assert!(!is_valid_spotify_id("0VjIjW4GlUZAMYd2vXMi3_"));
+        assert!(!is_valid_spotify_id("0VjIjW4GlUZAMYd2vXMi3-"));
+        assert!(!is_valid_spotify_id("0VjIjW4GlUZAMYd2vXMi3bb"));
+
+        assert_eq!(
+            extract_spotify_uri_parts("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"),
+            Some(("track".to_string(), "0VjIjW4GlUZAMYd2vXMi3b".to_string()))
+        );
+        assert_eq!(
+            extract_spotify_uri_parts("spotify:PLAYLIST:37i9dQZF1DXcBWIGoYBM5M"),
+            Some((
+                "playlist".to_string(),
+                "37i9dQZF1DXcBWIGoYBM5M".to_string()
+            ))
+        );
+        assert_eq!(extract_spotify_uri_parts("spotify:track:latest_mr_b"), None);
+        assert_eq!(extract_spotify_uri_parts("spotify:search:blinding"), None);
+    }
+
+    #[test]
+    fn cleans_conversational_spotify_queries() {
+        assert_eq!(
+            clean_spotify_query("  play Blinding Lights on Spotify  "),
+            "Blinding Lights"
+        );
+        assert_eq!(
+            clean_spotify_query("Play Starboy in spotify"),
+            "Starboy"
+        );
+        assert_eq!(clean_spotify_query("Starboy"), "Starboy");
+        assert_eq!(clean_spotify_query("play"), "play");
+        assert_eq!(clean_spotify_query("spotify"), "spotify");
+    }
+
+    #[test]
+    fn scores_and_selects_wikidata_tracks_safely() {
+        assert_eq!(
+            score_query_title_match("Blinding Lights by The Weeknd", "Blinding Lights song by The Weeknd"),
+            3
+        );
+        assert_eq!(
+            score_query_title_match("Blinding Lights", "Unrelated Classical Piece"),
+            0
+        );
+
+        let search_qids = vec![
+            "Q1".to_string(),
+            "Q2".to_string(),
+            "Q3".to_string(),
+            "Q4".to_string(),
+        ];
+        let entities = json!({
+            "Q1": {
+                "labels": { "en": { "value": "Unrelated Track" } },
+                "descriptions": { "en": { "value": "2020 single by Someone" } },
+                "claims": {
+                    "P2207": [{ "mainsnak": { "datavalue": { "value": "1111111111111111111111" } } }]
+                }
+            },
+            "Q2": {
+                "labels": { "en": { "value": "Blinding Lights" } },
+                "descriptions": { "en": { "value": "2019 single by The Weeknd" } },
+                "claims": {
+                    "P2207": [{ "mainsnak": { "datavalue": { "value": "bad_id" } } }]
+                }
+            },
+            "Q3": {
+                "labels": { "en": { "value": "Blinding Lights" } },
+                "descriptions": { "en": { "value": "2019 single by The Weeknd" } },
+                "claims": {
+                    "P2207": [{ "mainsnak": { "datavalue": { "value": "0VjIjW4GlUZAMYd2vXMi3b" } } }]
+                }
+            },
+            "Q4": {
+                "labels": { "en": { "value": "Blinding Lights Acoustic" } },
+                "descriptions": { "en": { "value": "cover" } },
+                "claims": {
+                    "P2207": [{ "mainsnak": { "datavalue": { "value": "2222222222222222222222" } } }]
+                }
+            }
+        });
+
+        assert_eq!(
+            select_best_wikidata_track("Blinding Lights", &search_qids, &entities),
+            Some((
+                "0VjIjW4GlUZAMYd2vXMi3b".to_string(),
+                "Blinding Lights".to_string()
+            ))
+        );
+        assert_eq!(
+            select_best_wikidata_track("Completely Different Song", &search_qids, &entities),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_safe_windows_uia_script_and_parses_results() {
+        let script = build_windows_play_query_script(
+            "spotify:search:Don't%20Stop\r\nMe\0",
+            &["don't".to_string(), "stop\nme".to_string()],
+            false,
+        );
+        assert!(script.contains("Start-Process 'spotify:search:Don''t%20StopMe'"));
+        assert!(script.contains("'don''t', 'stopme'"));
+        assert!(script.contains("winBottom - 130"));
+        assert!(script.contains("winLeft + 140"));
+        assert!(script.contains("UIAutomationClient"));
+        assert!(script.contains("InvokePattern"));
+        assert!(!script.contains('\0'));
+
+        assert_eq!(
+            parse_windows_play_result("PLAYING||The Weeknd - Blinding Lights"),
+            (
+                true,
+                "uia_or_uri_playing".to_string(),
+                Some("The Weeknd - Blinding Lights".to_string())
+            )
+        );
+        assert_eq!(
+            parse_windows_play_result("INVOKED||Play Blinding Lights||Spotify Free"),
+            (
+                true,
+                "uia_invoked".to_string(),
+                Some("Spotify Free".to_string())
+            )
+        );
+        assert_eq!(
+            parse_windows_play_result("OPENED||Spotify Free"),
+            (
+                false,
+                "uri_opened_only".to_string(),
+                Some("Spotify Free".to_string())
+            )
+        );
+        assert_eq!(
+            parse_windows_play_result(""),
+            (false, "unknown".to_string(), None)
+        );
     }
 }
