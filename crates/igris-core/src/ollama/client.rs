@@ -10,6 +10,21 @@ use crate::ollama::types::{
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
+async fn wait_for_cancel(cancel: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel.as_mut() else {
+        std::future::pending::<()>().await;
+        unreachable!()
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OllamaClient {
     http: Client,
@@ -170,14 +185,23 @@ impl OllamaClient {
     where
         F: FnMut(PullProgressEvent) + Send,
     {
+        let mut cancel = Some(cancel);
+        if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+            return Err(AppError::new(ErrorKind::Cancelled, "Model download cancelled."));
+        }
         let url = format!("{}/api/pull", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "name": model, "stream": true }))
-            .send()
-            .await
-            .map_err(|e| AppError::new(ErrorKind::OllamaUnavailable, e.to_string()))?;
+        let resp = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel) => {
+                return Err(AppError::new(ErrorKind::Cancelled, "Model download cancelled."));
+            }
+            res = self
+                .http
+                .post(&url)
+                .json(&serde_json::json!({ "name": model, "stream": true }))
+                .send() => res,
+        }
+        .map_err(|e| AppError::new(ErrorKind::OllamaUnavailable, e.to_string()))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -189,10 +213,17 @@ impl OllamaClient {
 
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
-        while let Some(chunk) = stream.next().await {
-            if *cancel.borrow() {
-                return Err(AppError::new(ErrorKind::Cancelled, "Model download cancelled."));
-            }
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel) => {
+                    return Err(AppError::new(ErrorKind::Cancelled, "Model download cancelled."));
+                }
+                next = stream.next() => match next {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
             let bytes = chunk.map_err(|e| AppError::network(e.to_string()))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(pos) = buf.find('\n') {
@@ -240,19 +271,23 @@ impl OllamaClient {
         &self,
         request: &OllamaChatRequest,
         mut on_token: F,
-        cancel: Option<watch::Receiver<bool>>,
+        mut cancel: Option<watch::Receiver<bool>>,
     ) -> AppResult<AssistantTurn>
     where
         F: FnMut(&str) + Send,
     {
+        if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+            return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+        }
         let url = format!("{}/api/chat", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(request)
-            .send()
-            .await
-            .map_err(|e| AppError::new(ErrorKind::OllamaUnavailable, e.to_string()))?;
+        let resp = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel) => {
+                return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+            }
+            res = self.http.post(&url).json(request).send() => res,
+        }
+        .map_err(|e| AppError::new(ErrorKind::OllamaUnavailable, e.to_string()))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -266,12 +301,17 @@ impl OllamaClient {
         let mut full_content = String::new();
         let mut tool_calls = Vec::new();
 
-        while let Some(chunk) = stream.next().await {
-            if let Some(ref c) = cancel {
-                if *c.borrow() {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel) => {
                     return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
                 }
-            }
+                next = stream.next() => match next {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
             let bytes = chunk.map_err(|e| AppError::network(e.to_string()))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(pos) = buf.find('\n') {
@@ -404,5 +444,43 @@ mod tests {
         assert!(client.is_running().await, "local Ollama should be running");
         let models = client.list_models().await.expect("list models");
         assert!(!models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_stream_cancels_while_waiting_for_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test listener");
+        let addr = listener.local_addr().unwrap();
+
+        let _server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let client = OllamaClient::new(Some(format!("http://{addr}")));
+        let req = OllamaChatRequest {
+            model: "qwen2.5:3b".to_string(),
+            messages: vec![],
+            tools: vec![],
+            stream: true,
+            options: crate::ollama::types::OllamaOptions { num_ctx: 2048 },
+        };
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.chat_stream(&req, |_| {}, Some(rx)),
+        )
+        .await
+        .expect("chat_stream must abort cleanly on cancel while waiting for headers")
+        .expect_err("must return Cancelled error");
+
+        assert_eq!(err.kind, ErrorKind::Cancelled);
     }
 }

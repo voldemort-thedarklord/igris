@@ -27,6 +27,12 @@ pub struct ActiveDownloadEntry {
     pub done_rx: watch::Receiver<Option<Result<(), AppError>>>,
 }
 
+pub struct ActiveChatTurn {
+    pub run_id: String,
+    pub cancel_tx: watch::Sender<bool>,
+    pub abort_handle: tokio::task::AbortHandle,
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub db: RwLock<Option<Database>>,
@@ -40,7 +46,7 @@ pub struct AppState {
     pub pull_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_whisper_download: Arc<Mutex<Option<ActiveDownloadEntry>>>,
     pub active_tts_download: Arc<Mutex<Option<ActiveDownloadEntry>>>,
-    pub chat_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub chat_cancels: Arc<Mutex<HashMap<String, ActiveChatTurn>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
     pub proc_mgr: Arc<ProjectProcessManager>,
     pub preview_mgr: Arc<StaticPreviewManager>,

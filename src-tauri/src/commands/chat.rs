@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+
+static CHAT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use igris_core::agent::approval::{
     ApprovalDecision, ApprovalDecisionPayload, ApprovalGate, ApprovalRequest,
@@ -17,7 +20,51 @@ use igris_core::settings::get_setting_string;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, watch, Mutex};
 
-use crate::state::{load_voice_config_sync, AppState};
+use crate::state::{load_voice_config_sync, ActiveChatTurn, AppState};
+
+fn emit_done_event(app: &AppHandle, conversation_id: &str) {
+    let _ = app.emit(
+        "chat://event",
+        ChatEvent {
+            conversation_id: conversation_id.to_string(),
+            kind: "done".to_string(),
+            delta: None,
+            tool_name: None,
+            args: None,
+            risk: None,
+            summary: None,
+            approval_id: None,
+            result: None,
+            error: None,
+            message_id: None,
+        },
+    );
+}
+
+struct ChatCancelCleanupGuard {
+    cancels_map: Arc<Mutex<HashMap<String, ActiveChatTurn>>>,
+    conversation_id: String,
+    run_id: String,
+}
+
+impl Drop for ChatCancelCleanupGuard {
+    fn drop(&mut self) {
+        let cancels_map = self.cancels_map.clone();
+        let conversation_id = self.conversation_id.clone();
+        let run_id = self.run_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut map = cancels_map.lock().await;
+                if map
+                    .get(&conversation_id)
+                    .is_some_and(|entry| entry.run_id == run_id)
+                {
+                    map.remove(&conversation_id);
+                }
+            });
+        }
+    }
+}
 
 pub struct TauriApprovalGate {
     pub pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
@@ -152,18 +199,26 @@ pub async fn launch_agent_turn(
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    {
-        let mut cancels = state.chat_cancels.lock().await;
-        if let Some(prev) = cancels.insert(conversation_id.clone(), cancel_tx) {
-            let _ = prev.send(true);
-        }
-    }
-
+    let run_id = format!("run-{}", CHAT_RUN_SEQ.fetch_add(1, Ordering::Relaxed));
     let cancels_map = state.chat_cancels.clone();
     let conv_id_spawn = conversation_id.clone();
+    let run_id_spawn = run_id.clone();
     let speak_reply = auto_speak.unwrap_or(voice_mode && voice_cfg.tts_enabled);
 
-    tokio::spawn(async move {
+    let mut cancels = state.chat_cancels.lock().await;
+    if let Some(prev) = cancels.remove(&conversation_id) {
+        let _ = prev.cancel_tx.send(true);
+    }
+
+    let cancels_for_guard = cancels_map.clone();
+    let app_task = app.clone();
+    let join_handle = tokio::spawn(async move {
+        let app = app_task;
+        let _cleanup_guard = ChatCancelCleanupGuard {
+            cancels_map: cancels_for_guard,
+            conversation_id: conv_id_spawn.clone(),
+            run_id: run_id_spawn.clone(),
+        };
         let app_emit = app.clone();
         let conv_for_err = conv_id_spawn.clone();
         let reply_buf = Arc::new(StdMutex::new(String::new()));
@@ -223,20 +278,24 @@ pub async fn launch_agent_turn(
         .await;
 
         if let Err(err) = res {
-            let err_ev = ChatEvent {
-                conversation_id: conv_for_err,
-                kind: "error".to_string(),
-                delta: None,
-                tool_name: None,
-                args: None,
-                risk: None,
-                summary: None,
-                approval_id: None,
-                result: None,
-                error: Some(err.message),
-                message_id: None,
-            };
-            let _ = app.emit("chat://event", err_ev);
+            if err.kind == ErrorKind::Cancelled {
+                emit_done_event(&app, &conv_for_err);
+            } else {
+                let err_ev = ChatEvent {
+                    conversation_id: conv_for_err,
+                    kind: "error".to_string(),
+                    delta: None,
+                    tool_name: None,
+                    args: None,
+                    risk: None,
+                    summary: None,
+                    approval_id: None,
+                    result: None,
+                    error: Some(err.message),
+                    message_id: None,
+                };
+                let _ = app.emit("chat://event", err_ev);
+            }
         } else if speak_reply {
             let spoken = reply_buf
                 .lock()
@@ -257,8 +316,24 @@ pub async fn launch_agent_turn(
             }
         }
 
-        cancels_map.lock().await.remove(&conv_id_spawn);
+        let mut map = cancels_map.lock().await;
+        if map
+            .get(&conv_id_spawn)
+            .is_some_and(|entry| entry.run_id == run_id_spawn)
+        {
+            map.remove(&conv_id_spawn);
+        }
     });
+
+    cancels.insert(
+        conversation_id,
+        ActiveChatTurn {
+            run_id,
+            cancel_tx,
+            abort_handle: join_handle.abort_handle(),
+        },
+    );
+    drop(cancels);
 
     Ok(())
 }
@@ -281,12 +356,32 @@ pub async fn send_chat_message(
 
 #[tauri::command]
 pub async fn cancel_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<(), AppError> {
-    let mut map = state.chat_cancels.lock().await;
-    if let Some(tx) = map.remove(&conversation_id) {
-        let _ = tx.send(true);
+    state.tts.stop();
+    state.voice_ctrl.set_speaking(false);
+
+    let removed = {
+        let mut map = state.chat_cancels.lock().await;
+        map.remove(&conversation_id)
+    };
+
+    if let Some(active) = removed {
+        let _ = active.cancel_tx.send(true);
+        let abort_handle = active.abort_handle.clone();
+        let app_watchdog = app.clone();
+        let conv_watchdog = conversation_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if !abort_handle.is_finished() {
+                abort_handle.abort();
+                emit_done_event(&app_watchdog, &conv_watchdog);
+            }
+        });
+    } else {
+        emit_done_event(&app, &conversation_id);
     }
     Ok(())
 }

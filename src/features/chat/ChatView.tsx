@@ -33,7 +33,7 @@ export function ChatView({
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
-  const [streaming, setStreaming] = useState(false);
+  const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState("");
   const [liveSteps, setLiveSteps] = useState<ToolStepData[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
@@ -45,6 +45,9 @@ export function ChatView({
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
+  const streamingConvIdRef = useRef<string | null>(null);
+  streamingConvIdRef.current = streamingConvId;
+  const streaming = streamingConvId !== null && streamingConvId === activeId;
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadConversations = async (selectFirst = false) => {
@@ -108,7 +111,8 @@ export function ChatView({
     if (!pendingVoiceCommand) return;
     setActiveId(pendingVoiceCommand.conversation_id);
     activeIdRef.current = pendingVoiceCommand.conversation_id;
-    setStreaming(true);
+    streamingConvIdRef.current = pendingVoiceCommand.conversation_id;
+    setStreamingConvId(pendingVoiceCommand.conversation_id);
     setStreamingText("");
     setLiveSteps([]);
     setPendingApproval(null);
@@ -122,7 +126,41 @@ export function ChatView({
       setRecentBuiltProject(proj);
     });
     const unlistenChat = subscribeEvent(events.onChatEvent, (ev) => {
-      if (ev.conversation_id !== activeIdRef.current) return;
+      if (ev.kind === "done") {
+        if (streamingConvIdRef.current === ev.conversation_id) {
+          streamingConvIdRef.current = null;
+          setStreamingConvId(null);
+        }
+        if (ev.conversation_id === activeIdRef.current) {
+          setStreamingText("");
+          setLiveSteps([]);
+          setPendingApproval(null);
+          void loadMessages(ev.conversation_id);
+          void loadConversations(false);
+        }
+        return;
+      }
+
+      if (ev.kind === "error") {
+        if (streamingConvIdRef.current === ev.conversation_id) {
+          streamingConvIdRef.current = null;
+          setStreamingConvId(null);
+        }
+        if (ev.conversation_id === activeIdRef.current) {
+          setError(ev.error ?? "Agent error");
+          setStreamingText("");
+          setLiveSteps([]);
+          setPendingApproval(null);
+        }
+        return;
+      }
+
+      if (
+        ev.conversation_id !== activeIdRef.current ||
+        streamingConvIdRef.current !== ev.conversation_id
+      ) {
+        return;
+      }
 
       switch (ev.kind) {
         case "token":
@@ -178,22 +216,6 @@ export function ChatView({
         case "message_done":
           setStreamingText("");
           break;
-        case "error":
-          setError(ev.error ?? "Agent error");
-          setStreaming(false);
-          setPendingApproval(null);
-          break;
-        case "done": {
-          setStreaming(false);
-          setStreamingText("");
-          setLiveSteps([]);
-          setPendingApproval(null);
-          if (activeIdRef.current) {
-            void loadMessages(activeIdRef.current);
-            void loadConversations(false);
-          }
-          break;
-        }
       }
     });
     return () => {
@@ -239,7 +261,8 @@ export function ChatView({
     }
 
     setInput("");
-    setStreaming(true);
+    streamingConvIdRef.current = convId;
+    setStreamingConvId(convId);
     setStreamingText("");
     setLiveSteps([]);
     setPendingApproval(null);
@@ -262,7 +285,27 @@ export function ChatView({
       await api.sendChatMessage(convId, text, autoSpeak);
     } catch (err) {
       setError(normalizeError(err).message);
-      setStreaming(false);
+      streamingConvIdRef.current = null;
+      setStreamingConvId(null);
+    }
+  };
+
+  const handleStop = async () => {
+    const targetId = streamingConvIdRef.current ?? activeIdRef.current;
+    streamingConvIdRef.current = null;
+    setStreamingConvId(null);
+    setStreamingText("");
+    setLiveSteps([]);
+    setPendingApproval(null);
+    if (!targetId) return;
+    try {
+      await api.cancelChat(targetId);
+    } catch (err) {
+      setError(normalizeError(err).message);
+    } finally {
+      if (activeIdRef.current === targetId) {
+        void loadMessages(targetId);
+      }
     }
   };
 
@@ -286,6 +329,14 @@ export function ChatView({
   };
 
   const handleDeleteConv = async (id: string) => {
+    if (streamingConvIdRef.current === id) {
+      streamingConvIdRef.current = null;
+      setStreamingConvId(null);
+      setStreamingText("");
+      setLiveSteps([]);
+      setPendingApproval(null);
+      void api.cancelChat(id).catch(() => {});
+    }
     await api.deleteConversation(id);
     const remaining = conversations.filter((c) => c.id !== id);
     setConversations(remaining);
@@ -584,7 +635,8 @@ export function ChatView({
               <button
                 type="button"
                 aria-label="Stop generation"
-                onClick={() => activeId && void api.cancelChat(activeId)}
+                title="Stop generation"
+                onClick={() => void handleStop()}
                 className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/20 text-red-300 hover:bg-red-500/30"
               >
                 <Square className="h-4 w-4" />

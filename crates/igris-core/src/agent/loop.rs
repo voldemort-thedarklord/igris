@@ -29,6 +29,17 @@ use crate::settings::get_setting_bool;
 const MAX_AGENT_ITERATIONS: usize = 8;
 const HISTORY_LIMIT: usize = 30;
 
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ChatEvent {
@@ -165,6 +176,10 @@ where
     .await
     .map_err(|e| AppError::internal(e.to_string()))??;
 
+    if *cancel.borrow() {
+        return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+    }
+
     // Deterministic project builder: any command starting with `build ` (or `/build `)
     // scaffolds and generates the requested project directly in one reliable pass.
     if let (Some(ws_dir), Some(intent)) = (ctx.workspace_dir.as_ref(), parse_build_command(user_text))
@@ -179,21 +194,27 @@ where
         ev_start.args = Some(start_args);
         emit(ev_start);
 
-        let build_res = run_build_project_pipeline(
-            model,
-            model_name,
-            &ctx.db,
-            ws_dir,
-            &intent,
-            None,
-            cancel.clone(),
-            |prog| {
-                let mut ev_tok = ChatEvent::base(conversation_id, "token");
-                ev_tok.delta = Some(format!("• {}\n", prog.message));
-                emit(ev_tok);
-            },
-        )
-        .await?;
+        let mut cancel_wait = cancel.clone();
+        let build_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_wait) => {
+                return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+            }
+            res = run_build_project_pipeline(
+                model,
+                model_name,
+                &ctx.db,
+                ws_dir,
+                &intent,
+                None,
+                cancel.clone(),
+                |prog| {
+                    let mut ev_tok = ChatEvent::base(conversation_id, "token");
+                    ev_tok.delta = Some(format!("• {}\n", prog.message));
+                    emit(ev_tok);
+                },
+            ) => res?,
+        };
 
         let result_json = serde_json::to_string(&build_res)?;
         let mut ev_res = ChatEvent::base(conversation_id, "tool_result");
@@ -340,6 +361,10 @@ where
         });
 
         for call in turn.tool_calls {
+            if *cancel.borrow() {
+                return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+            }
+
             let tool_name = call.function.name.clone();
             let mut args = call.function.arguments.clone();
 
@@ -350,84 +375,97 @@ where
 
             let tool_result_str = match registry.get(&tool_name) {
                 None => format!("Error: unknown tool '{tool_name}'."),
-                Some(tool) => match tool.prepare_args(ctx, args).await {
-                    Err(err) => format!("Tool error ({:?}): {}", err.kind, err.message),
-                    Ok(prepared_args) => {
-                        args = prepared_args;
-                        let risk = tool.risk();
-                        let need_approval =
-                            requires_approval(&tool_name, risk, auto_approve_low, tainted);
-                        let mut approved = true;
+                Some(tool) => {
+                    let mut cancel_prep = cancel.clone();
+                    let prep_res = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_prep) => {
+                            return Err(AppError::new(ErrorKind::Cancelled, "Generation cancelled."));
+                        }
+                        res = tool.prepare_args(ctx, args) => res,
+                    };
+                    match prep_res {
+                        Err(err) => format!("Tool error ({:?}): {}", err.kind, err.message),
+                        Ok(prepared_args) => {
+                            args = prepared_args;
+                            let risk = tool.risk();
+                            let need_approval =
+                                requires_approval(&tool_name, risk, auto_approve_low, tainted);
+                            let mut approved = true;
 
-                        if need_approval {
-                            let approval_id = uuid::Uuid::new_v4().to_string();
-                            let summary = tool.summarize(&args);
+                            if need_approval {
+                                let approval_id = uuid::Uuid::new_v4().to_string();
+                                let summary = tool.summarize(&args);
 
-                            let mut app_ev = ChatEvent::base(conversation_id, "approval_required");
-                            app_ev.approval_id = Some(approval_id.clone());
-                            app_ev.tool_name = Some(tool_name.clone());
-                            app_ev.args = Some(args.clone());
-                            app_ev.risk = Some(risk);
-                            app_ev.summary = Some(summary.clone());
-                            emit(app_ev);
+                                let mut app_ev = ChatEvent::base(conversation_id, "approval_required");
+                                app_ev.approval_id = Some(approval_id.clone());
+                                app_ev.tool_name = Some(tool_name.clone());
+                                app_ev.args = Some(args.clone());
+                                app_ev.risk = Some(risk);
+                                app_ev.summary = Some(summary.clone());
+                                emit(app_ev);
 
-                            let mut cancel_wait = cancel.clone();
-                            let req = ApprovalRequest {
-                                id: approval_id,
-                                conversation_id: conversation_id.to_string(),
-                                tool_name: tool_name.clone(),
-                                args: args.clone(),
-                                risk,
-                                summary,
-                            };
-                            let decision = tokio::select! {
-                                res = approval_gate.request_approval(req) => res?,
-                                _ = async {
-                                    loop {
-                                        if *cancel_wait.borrow() {
-                                            break;
-                                        }
-                                        if cancel_wait.changed().await.is_err() {
-                                            std::future::pending::<()>().await;
+                                let mut cancel_wait = cancel.clone();
+                                let req = ApprovalRequest {
+                                    id: approval_id,
+                                    conversation_id: conversation_id.to_string(),
+                                    tool_name: tool_name.clone(),
+                                    args: args.clone(),
+                                    risk,
+                                    summary,
+                                };
+                                let decision = tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel_wait) => {
+                                        return Err(AppError::new(
+                                            ErrorKind::Cancelled,
+                                            "Generation cancelled.",
+                                        ));
+                                    }
+                                    res = approval_gate.request_approval(req) => res?,
+                                };
+
+                                match decision.decision {
+                                    ApprovalDecision::Approve => {
+                                        if let Some(edited) = decision.edited_args {
+                                            args = edited;
                                         }
                                     }
-                                } => {
-                                    return Err(AppError::new(
-                                        ErrorKind::Cancelled,
-                                        "Generation cancelled.",
-                                    ));
-                                }
-                            };
-
-                            match decision.decision {
-                                ApprovalDecision::Approve => {
-                                    if let Some(edited) = decision.edited_args {
-                                        args = edited;
+                                    ApprovalDecision::Deny => {
+                                        approved = false;
                                     }
-                                }
-                                ApprovalDecision::Deny => {
-                                    approved = false;
                                 }
                             }
-                        }
 
-                        if !approved {
-                            "User denied this action.".to_string()
-                        } else {
-                            match tool.execute(ctx, args).await {
-                                Ok(out) => {
-                                    if out.taints_turn {
-                                        tainted = true;
+                            if !approved {
+                                "User denied this action.".to_string()
+                            } else {
+                                let mut cancel_exec = cancel.clone();
+                                let exec_res = tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel_exec) => {
+                                        return Err(AppError::new(
+                                            ErrorKind::Cancelled,
+                                            "Generation cancelled.",
+                                        ));
                                     }
-                                    out.content
-                                }
-                                Err(err) => {
-                                    format!("Tool error ({:?}): {}", err.kind, err.message)
+                                    res = tool.execute(ctx, args) => res,
+                                };
+                                match exec_res {
+                                    Ok(out) => {
+                                        if out.taints_turn {
+                                            tainted = true;
+                                        }
+                                        out.content
+                                    }
+                                    Err(err) => {
+                                        format!("Tool error ({:?}): {}", err.kind, err.message)
+                                    }
                                 }
                             }
                         }
                     }
-                },
+                }
             };
 
             let db_clone = ctx.db.clone();
@@ -1007,6 +1045,62 @@ mod tests {
         )
         .await
         .expect("cancel must not hang")
+        .expect_err("must return Cancelled");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_running_tool_aborts_immediately() {
+        struct HangingReadTool;
+        #[async_trait]
+        impl crate::agent::tools::AgentTool for HangingReadTool {
+            fn name(&self) -> &'static str {
+                "slow_read"
+            }
+            fn description(&self) -> &'static str {
+                "Simulates a long-running read-only tool."
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object", "properties": {} })
+            }
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::ReadOnly
+            }
+            async fn execute(
+                &self,
+                _ctx: &ToolContext,
+                _args: Value,
+            ) -> AppResult<crate::agent::tools::ToolOutput> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let (db, ctx, path) = setup_ctx();
+        let conv = create_conversation(&db, None).unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(HangingReadTool));
+
+        let model = ScriptedModel::new(vec![AssistantTurn {
+            content: String::new(),
+            tool_calls: vec![tool_call("slow_read", json!({}))],
+        }]);
+        let gate = RecordingGate::new(ApprovalDecision::Deny);
+        let (tx, rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_agent_turn(&model, "mock", &ctx, &reg, &gate, &conv.id, "run slow read", rx, |_| {}),
+        )
+        .await
+        .expect("cancel must interrupt running tool immediately")
         .expect_err("must return Cancelled");
         assert_eq!(err.kind, ErrorKind::Cancelled);
 
