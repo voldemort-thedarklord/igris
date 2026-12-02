@@ -27,6 +27,8 @@ import type { ProjectRecord } from "../bindings/ProjectRecord";
 import type { ProjectFileEntry } from "../bindings/ProjectFileEntry";
 import type { ProjectTemplateInfo } from "../bindings/ProjectTemplateInfo";
 import type { BuildProjectResult } from "../bindings/BuildProjectResult";
+import type { ProjectAiMessage } from "../bindings/ProjectAiMessage";
+import type { ProjectAiEditResult } from "../bindings/ProjectAiEditResult";
 import type { VoiceConfig } from "../bindings/VoiceConfig";
 import type { VoiceState } from "../bindings/VoiceState";
 import type { AudioDeviceInfo } from "../bindings/AudioDeviceInfo";
@@ -187,6 +189,28 @@ export const api = {
       templateOverride: templateOverride ?? null,
       nameOverride: nameOverride ?? null,
     }),
+  startProjectTerminal: (projectId: string, cols: number, rows: number) =>
+    invoke<boolean>("start_project_terminal", { projectId, cols, rows }),
+  writeProjectTerminal: (projectId: string, data: string) =>
+    invoke<void>("write_project_terminal", { projectId, data }),
+  resizeProjectTerminal: (projectId: string, cols: number, rows: number) =>
+    invoke<void>("resize_project_terminal", { projectId, cols, rows }),
+  closeProjectTerminal: (projectId: string) =>
+    invoke<void>("close_project_terminal", { projectId }),
+  projectAiChat: (
+    projectId: string,
+    instruction: string,
+    activeFile: string | null,
+    history: ProjectAiMessage[]
+  ) =>
+    invoke<ProjectAiEditResult>("project_ai_chat", {
+      projectId,
+      instruction,
+      activeFile,
+      history,
+    }),
+  cancelProjectAi: (projectId: string) =>
+    invoke<void>("cancel_project_ai", { projectId }),
 
   // Voice & Wake Word
   getVoiceConfig: () => invoke<VoiceConfig>("get_voice_config"),

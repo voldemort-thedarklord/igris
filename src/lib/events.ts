@@ -4,6 +4,8 @@ import type { PullProgressEvent } from "../bindings/PullProgressEvent";
 import type { ChatEvent } from "../bindings/ChatEvent";
 import type { DueReminder } from "../bindings/DueReminder";
 import type { ProjectCommandOutputEvent } from "../bindings/ProjectCommandOutputEvent";
+import type { ProjectTerminalOutputEvent } from "../bindings/ProjectTerminalOutputEvent";
+import type { ProjectAiStreamEvent } from "../bindings/ProjectAiStreamEvent";
 import type { ProjectRecord } from "../bindings/ProjectRecord";
 import type { ProjectBuildProgressEvent } from "../bindings/ProjectBuildProgressEvent";
 import type { VoiceEvent } from "../bindings/VoiceEvent";
@@ -54,6 +56,12 @@ export const events = {
     cb: (ev: ProjectBuildProgressEvent) => void
   ): Promise<UnlistenFn> =>
     listen<ProjectBuildProgressEvent>("projects://build-progress", (e) => cb(e.payload)),
+  onProjectTerminalOutput: (
+    cb: (ev: ProjectTerminalOutputEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<ProjectTerminalOutputEvent>("projects://terminal-output", (e) => cb(e.payload)),
+  onProjectAiEvent: (cb: (ev: ProjectAiStreamEvent) => void): Promise<UnlistenFn> =>
+    listen<ProjectAiStreamEvent>("projects://ai-event", (e) => cb(e.payload)),
   onVoiceEvent: (cb: (ev: VoiceEvent) => void): Promise<UnlistenFn> =>
     listen<VoiceEvent>("voice://event", (e) => cb(e.payload)),
   onVoiceModelProgress: (

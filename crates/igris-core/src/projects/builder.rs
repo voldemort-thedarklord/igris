@@ -11,8 +11,8 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::ollama::types::{OllamaChatMessage, OllamaChatRequest, OllamaOptions};
 use crate::projects::preview_server::StaticPreviewManager;
 use crate::projects::templates::{
-    create_project_from_template, list_project_files, read_project_file, write_project_file,
-    ProjectRecord, ProjectTemplate,
+    create_project_from_template, delete_project_file, list_project_files, read_project_file,
+    write_project_file, ProjectRecord, ProjectTemplate,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,32 @@ pub struct ProjectBuildProgressEvent {
     pub message: String,
     pub project_id: Option<String>,
     pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectAiMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectAiEditResult {
+    pub reply: String,
+    pub written_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectAiStreamEvent {
+    pub project_id: String,
+    pub kind: String,
+    pub delta: Option<String>,
+    pub file_path: Option<String>,
+    pub message: Option<String>,
 }
 
 fn collapse_repeated_chars(word: &str) -> String {
@@ -1183,6 +1209,431 @@ where
     })
 }
 
+/// Parses `===DELETE_FILE: relative/path===` directives from AI output.
+pub fn parse_deleted_files(raw_output: &str) -> Vec<String> {
+    let stripped = strip_think_blocks(raw_output);
+    let mut out = Vec::new();
+    for line in stripped.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        for prefix in ["===DELETE_FILE:", "=== DELETE_FILE:"] {
+            if upper.starts_with(prefix) {
+                let mut rest = trimmed[prefix.len()..].trim();
+                if let Some(s) = rest.strip_suffix("===") {
+                    rest = s.trim();
+                }
+                if let Some(valid) = sanitize_rel_file_path(rest) {
+                    if !out.contains(&valid) {
+                        out.push(valid);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Strips `<think>` blocks, `===FILE:...===` code blocks, and `===DELETE_FILE:...===` lines
+/// so the project AI sidebar shows a clean conversational explanation.
+pub fn strip_file_blocks_for_reply(raw_output: &str) -> String {
+    let stripped = strip_think_blocks(raw_output);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_file_block = false;
+
+    for line in stripped.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("===DELETE_FILE:") || upper.starts_with("=== DELETE_FILE:") {
+            continue;
+        }
+        if parse_file_start_marker(trimmed).is_some() {
+            in_file_block = true;
+            continue;
+        }
+        if is_file_end_marker(trimmed) {
+            in_file_block = false;
+            continue;
+        }
+        if !in_file_block {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    let mut collapsed = Vec::with_capacity(out_lines.len());
+    let mut prev_blank = false;
+    for l in out_lines {
+        let is_blank = l.trim().is_empty();
+        if is_blank && prev_blank {
+            continue;
+        }
+        prev_blank = is_blank;
+        collapsed.push(l);
+    }
+    collapsed.join("\n").trim().to_string()
+}
+
+fn is_skipped_context_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("node_modules/")
+        || lower.contains(".git/")
+        || lower.contains("target/")
+        || lower.ends_with(".class")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".woff2")
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "package-lock.json" | "cargo.lock" | "yarn.lock" | "pnpm-lock.yaml"
+    )
+}
+
+fn active_file_matches_fence_lang(active_file: &str, lang: &str) -> bool {
+    if lang.is_empty() {
+        return true;
+    }
+    let lower = active_file.to_ascii_lowercase();
+    match lang {
+        "java" => lower.ends_with(".java"),
+        "py" | "python" => lower.ends_with(".py"),
+        "js" | "javascript" | "jsx" => lower.ends_with(".js") || lower.ends_with(".jsx"),
+        "ts" | "typescript" | "tsx" => lower.ends_with(".ts") || lower.ends_with(".tsx"),
+        "vue" => lower.ends_with(".vue"),
+        "html" | "htm" => lower.ends_with(".html") || lower.ends_with(".htm"),
+        "css" | "scss" => lower.ends_with(".css") || lower.ends_with(".scss"),
+        "rs" | "rust" => lower.ends_with(".rs"),
+        "go" | "golang" => lower.ends_with(".go"),
+        "cpp" | "c++" | "c" | "h" | "hpp" => {
+            lower.ends_with(".cpp")
+                || lower.ends_with(".cc")
+                || lower.ends_with(".c")
+                || lower.ends_with(".h")
+                || lower.ends_with(".hpp")
+        }
+        "json" => lower.ends_with(".json"),
+        "toml" => lower.ends_with(".toml"),
+        "md" | "markdown" => lower.ends_with(".md"),
+        _ => false,
+    }
+}
+
+/// Runs a project-scoped AI turn with full project & active-file context and directly applies edits/deletions inside the project sandbox.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_project_ai_edit<F>(
+    model: &dyn ChatModel,
+    model_name: &str,
+    workspace_dir: &Path,
+    project: &ProjectRecord,
+    instruction: &str,
+    active_file: Option<&str>,
+    history: &[ProjectAiMessage],
+    cancel: watch::Receiver<bool>,
+    mut on_event: F,
+) -> AppResult<ProjectAiEditResult>
+where
+    F: FnMut(ProjectAiStreamEvent),
+{
+    if *cancel.borrow() {
+        return Err(AppError::new(
+            ErrorKind::Cancelled,
+            "Project AI request cancelled.",
+        ));
+    }
+
+    let template = ProjectTemplate::parse(&project.template).unwrap_or(ProjectTemplate::Html);
+    let info = template.info();
+    let active_clean = active_file.and_then(sanitize_rel_file_path);
+
+    let ws_c = workspace_dir.to_path_buf();
+    let rel_c = project.rel_path.clone();
+    let active_for_read = active_clean.clone();
+    let (existing_files, file_tree_str, context_xml) = tokio::task::spawn_blocking(move || {
+        let entries = list_project_files(&ws_c, &rel_c)?;
+        let files: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path)
+            .collect();
+        let tree_str = files.join("\n");
+
+        let mut context = String::new();
+        let mut budget = 14_000usize;
+        let mut seen = HashSet::new();
+
+        if let Some(ref af) = active_for_read {
+            if let Ok(content) = read_project_file(&ws_c, &rel_c, af) {
+                seen.insert(af.clone());
+                let take = content.len().min(budget);
+                context.push_str(&format!(
+                    "<active_file path=\"{af}\">\n{}\n</active_file>\n",
+                    &content[..take]
+                ));
+                budget = budget.saturating_sub(take);
+            }
+        }
+
+        for f in &files {
+            if budget == 0 {
+                break;
+            }
+            if seen.contains(f) || is_skipped_context_file(f) {
+                continue;
+            }
+            if let Ok(content) = read_project_file(&ws_c, &rel_c, f) {
+                let cap = content.len().min(4_000).min(budget);
+                context.push_str(&format!(
+                    "<project_file path=\"{f}\">\n{}\n</project_file>\n",
+                    &content[..cap]
+                ));
+                budget = budget.saturating_sub(cap);
+            }
+        }
+
+        Ok::<_, AppError>((files, tree_str, context))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    if *cancel.borrow() {
+        return Err(AppError::new(
+            ErrorKind::Cancelled,
+            "Project AI request cancelled.",
+        ));
+    }
+
+    on_event(ProjectAiStreamEvent {
+        project_id: project.id.clone(),
+        kind: "status".into(),
+        delta: None,
+        file_path: None,
+        message: Some("Reading project context & generating response...".into()),
+    });
+
+    let active_label = active_clean.as_deref().unwrap_or("none");
+    let sys_prompt = format!(
+        "You are Igris Project AI, a concise expert software engineer embedded inside Igris Projects Studio.\n\
+         Project: {} (template: {} / {})\n\
+         Primary entry file: {}\n\
+         Currently open editor file: {}\n\n\
+         Project files:\n{}\n\n\
+         Project context:\n{}\n\n\
+         Rules:\n\
+         - When the user asks to edit, fix, add, update, refactor, or build features in this project:\n\
+           1) Output a brief 1-3 sentence explanation of what you changed.\n\
+           2) For EVERY modified or newly created file, output the COMPLETE file contents inside exact markers (never use `// ... existing code` or placeholders):\n\
+              ===FILE: relative/path.ext===\n\
+              <complete file contents>\n\
+              ===END_FILE===\n\
+           3) To delete a file, emit a single line: ===DELETE_FILE: relative/path.ext===\n\
+         - When the user asks a pure question or explanation without requesting edits, answer concisely from the project context above without emitting any file markers.",
+        project.name, info.label, info.language, info.entry_file, active_label, file_tree_str, context_xml
+    );
+
+    let mut messages = Vec::with_capacity(12);
+    messages.push(OllamaChatMessage {
+        role: "system".into(),
+        content: sys_prompt,
+        tool_calls: None,
+        tool_name: None,
+    });
+    let hist_start = history.len().saturating_sub(10);
+    for msg in &history[hist_start..] {
+        let role = match msg.role.trim().to_ascii_lowercase().as_str() {
+            "assistant" => "assistant",
+            _ => "user",
+        };
+        if !msg.content.trim().is_empty() {
+            messages.push(OllamaChatMessage {
+                role: role.into(),
+                content: msg.content.clone(),
+                tool_calls: None,
+                tool_name: None,
+            });
+        }
+    }
+    messages.push(OllamaChatMessage {
+        role: "user".into(),
+        content: instruction.trim().to_string(),
+        tool_calls: None,
+        tool_name: None,
+    });
+
+    let req = OllamaChatRequest {
+        model: model_name.to_string(),
+        messages,
+        tools: Vec::new(),
+        stream: true,
+        options: OllamaOptions { num_ctx: 8192 },
+    };
+
+    let mut noop_tok = |_tok: String| {};
+    let turn = model
+        .chat_stream(&req, &mut noop_tok, Some(cancel.clone()))
+        .await?;
+
+    if *cancel.borrow() {
+        return Err(AppError::new(
+            ErrorKind::Cancelled,
+            "Project AI request cancelled.",
+        ));
+    }
+
+    // Parse file edits; if model returned a single untitled code block while editing an open file, target `active_clean`.
+    let explicit_files = parse_generated_files(&turn.content);
+    let mut parsed_files =
+        parse_generated_files_for_template(&turn.content, template, &existing_files);
+    if explicit_files.is_empty() {
+        if let Some(ref af) = active_clean {
+            let cleaned_raw = strip_think_blocks(&turn.content).replace("\r\n", "\n");
+            let mut single_fence: Option<(String, String)> = None;
+            let mut fence_count = 0usize;
+            let lines: Vec<&str> = cleaned_raw.lines().collect();
+            let mut i = 0;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.starts_with("```") {
+                    fence_count += 1;
+                    let lang = extract_fence_lang(t);
+                    let mut end = i + 1;
+                    let mut body_lines = Vec::new();
+                    while end < lines.len() && lines[end].trim() != "```" {
+                        body_lines.push(lines[end]);
+                        end += 1;
+                    }
+                    single_fence = Some((lang, body_lines.join("\n")));
+                    i = end + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if fence_count == 1 {
+                if let Some((lang, body)) = single_fence {
+                    let java_other_class = template == ProjectTemplate::Java
+                        && extract_java_public_class(&body).is_some_and(|cls| {
+                            !af.eq_ignore_ascii_case(&format!("src/{cls}.java"))
+                        });
+                    if active_file_matches_fence_lang(af, &lang) && !java_other_class {
+                        parsed_files = vec![(af.clone(), body)];
+                    }
+                }
+            }
+        }
+    }
+
+    let deleted_candidates = parse_deleted_files(&turn.content);
+    let mut written_files = Vec::new();
+    let mut deleted_files = Vec::new();
+
+    if !parsed_files.is_empty() || !deleted_candidates.is_empty() {
+        on_event(ProjectAiStreamEvent {
+            project_id: project.id.clone(),
+            kind: "status".into(),
+            delta: None,
+            file_path: None,
+            message: Some("Applying edits to project files...".into()),
+        });
+    }
+
+    for (rel_file, content) in parsed_files {
+        let ws_w = workspace_dir.to_path_buf();
+        let proj_rel = project.rel_path.clone();
+        let path_w = rel_file.clone();
+        let write_res = tokio::task::spawn_blocking(move || {
+            write_project_file(&ws_w, &proj_rel, &path_w, &content)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?;
+
+        if write_res.is_ok() {
+            on_event(ProjectAiStreamEvent {
+                project_id: project.id.clone(),
+                kind: "file_written".into(),
+                delta: None,
+                file_path: Some(rel_file.clone()),
+                message: Some(format!("Updated {rel_file}")),
+            });
+            written_files.push(rel_file);
+        }
+    }
+
+    for del_file in deleted_candidates {
+        if written_files.iter().any(|w| w == &del_file) {
+            continue;
+        }
+        let ws_d = workspace_dir.to_path_buf();
+        let proj_rel = project.rel_path.clone();
+        let path_d = del_file.clone();
+        let del_res = tokio::task::spawn_blocking(move || {
+            delete_project_file(&ws_d, &proj_rel, &path_d)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?;
+
+        if del_res.is_ok() {
+            on_event(ProjectAiStreamEvent {
+                project_id: project.id.clone(),
+                kind: "file_deleted".into(),
+                delta: None,
+                file_path: Some(del_file.clone()),
+                message: Some(format!("Deleted {del_file}")),
+            });
+            deleted_files.push(del_file);
+        }
+    }
+
+    let mut reply = strip_file_blocks_for_reply(&turn.content);
+    let summary = if written_files.is_empty() && deleted_files.is_empty() {
+        "Replied with project guidance.".to_string()
+    } else {
+        let mut parts = Vec::new();
+        if !written_files.is_empty() {
+            parts.push(format!(
+                "Updated {} file{}: {}",
+                written_files.len(),
+                if written_files.len() == 1 { "" } else { "s" },
+                written_files.join(", ")
+            ));
+        }
+        if !deleted_files.is_empty() {
+            parts.push(format!(
+                "Deleted {} file{}: {}",
+                deleted_files.len(),
+                if deleted_files.len() == 1 { "" } else { "s" },
+                deleted_files.join(", ")
+            ));
+        }
+        parts.join(". ") + "."
+    };
+
+    if reply.is_empty() {
+        reply = summary.clone();
+    }
+
+    on_event(ProjectAiStreamEvent {
+        project_id: project.id.clone(),
+        kind: "done".into(),
+        delta: None,
+        file_path: None,
+        message: Some(summary.clone()),
+    });
+
+    Ok(ProjectAiEditResult {
+        reply,
+        written_files,
+        deleted_files,
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1495,6 +1946,127 @@ public class Engine {}
         let main_java = read_project_file(&ws_dir, &res.project.rel_path, "src/Main.java").unwrap();
         assert!(!main_java.contains("Hello from Igris"));
         assert!(main_java.contains("Calculator.main(args);"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn parses_deleted_files_and_strips_file_blocks_for_reply() {
+        let raw = r#"
+<think>internal</think>
+Added scientific mode and removed legacy helper.
+
+===FILE: src/Main.java===
+public class Main {}
+===END_FILE===
+
+===DELETE_FILE: src/OldHelper.java===
+===DELETE_FILE: ../outside.txt===
+"#;
+        assert_eq!(parse_deleted_files(raw), vec!["src/OldHelper.java"]);
+        let reply = strip_file_blocks_for_reply(raw);
+        assert_eq!(reply, "Added scientific mode and removed legacy helper.");
+    }
+
+    #[tokio::test]
+    async fn project_ai_edit_injects_context_applies_edits_and_preserves_files_on_qa() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct CapturingModel {
+            replies: Mutex<VecDeque<String>>,
+            seen_system: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ChatModel for CapturingModel {
+            async fn chat_stream(
+                &self,
+                request: &OllamaChatRequest,
+                on_token: &mut (dyn FnMut(String) + Send),
+                _cancel: Option<watch::Receiver<bool>>,
+            ) -> AppResult<AssistantTurn> {
+                if let Some(sys) = request.messages.first() {
+                    self.seen_system.lock().unwrap().push(sys.content.clone());
+                }
+                let next = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_default();
+                on_token(next.clone());
+                Ok(AssistantTurn {
+                    content: next,
+                    tool_calls: Vec::new(),
+                })
+            }
+        }
+
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!("igris_ai_edit_{}.db", uuid::Uuid::new_v4()));
+        let ws_dir = std::env::temp_dir().join(format!("igris_ws_ai_{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let db = Database::open(&db_path, secrets.as_ref()).unwrap();
+
+        let proj =
+            create_project_from_template(&db, &ws_dir, "Calc", ProjectTemplate::Java).unwrap();
+        write_project_file(&ws_dir, &proj.rel_path, "src/Helper.java", "class Helper {}\n")
+            .unwrap();
+
+        let model = CapturingModel {
+            replies: Mutex::new(VecDeque::from([
+                "Updated `src/Helper.java` with an add method.\n===FILE: src/Helper.java===\npublic class Helper {\n    public static int add(int a, int b) { return a + b; }\n}\n===END_FILE===".to_string(),
+                "The helper class provides integer addition.".to_string(),
+            ])),
+            seen_system: Mutex::new(Vec::new()),
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        let edit_res = run_project_ai_edit(
+            &model,
+            "mock",
+            &ws_dir,
+            &proj,
+            "Add an add method",
+            Some("src/Helper.java"),
+            &[],
+            rx.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(edit_res.written_files, vec!["src/Helper.java".to_string()]);
+        assert_eq!(
+            edit_res.reply,
+            "Updated `src/Helper.java` with an add method."
+        );
+        let helper_disk = read_project_file(&ws_dir, &proj.rel_path, "src/Helper.java").unwrap();
+        assert!(helper_disk.contains("return a + b;"));
+
+        let sys_seen = model.seen_system.lock().unwrap()[0].clone();
+        assert!(sys_seen.contains("<active_file path=\"src/Helper.java\">"));
+
+        // Question-only turn must not modify files
+        let qa_res = run_project_ai_edit(
+            &model,
+            "mock",
+            &ws_dir,
+            &proj,
+            "What does Helper do?",
+            Some("src/Helper.java"),
+            &[ProjectAiMessage {
+                role: "user".into(),
+                content: "Add an add method".into(),
+            }],
+            rx,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(qa_res.written_files.is_empty());
+        assert_eq!(qa_res.reply, "The helper class provides integer addition.");
 
         let _ = std::fs::remove_dir_all(&ws_dir);
         let _ = std::fs::remove_file(&db_path);

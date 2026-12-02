@@ -3,6 +3,7 @@ import CodeMirror from "@uiw/react-codemirror";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  Bot,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -12,16 +13,13 @@ import {
   Folder,
   FolderOpen,
   Monitor,
-  Play,
   Plus,
   RefreshCw,
   Save,
   Search,
   Smartphone,
   Sparkles,
-  Square,
   Tablet,
-  Terminal,
   Trash2,
   ExternalLink,
   X,
@@ -30,6 +28,8 @@ import { api, normalizeError } from "../../lib/api";
 import { events, subscribeEvent } from "../../lib/events";
 import { useAppStore } from "../../lib/store";
 import { NewProjectModal } from "./NewProjectModal";
+import { ProjectTerminal } from "./ProjectTerminal";
+import { ProjectAiSidebar } from "./ProjectAiSidebar";
 import {
   buildFileTree,
   getFileTypeMeta,
@@ -41,11 +41,6 @@ import {
 import type { ProjectRecord } from "../../bindings/ProjectRecord";
 import type { ProjectFileEntry } from "../../bindings/ProjectFileEntry";
 import type { ProjectTemplateInfo } from "../../bindings/ProjectTemplateInfo";
-
-interface LogEntry {
-  stream: string;
-  line: string;
-}
 
 const STARTER_BUILDS = [
   {
@@ -90,14 +85,10 @@ export function ProjectsView() {
   const [creatingFile, setCreatingFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState("");
 
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [terminalOpen, setTerminalOpen] = useState(true);
-  const [customCmd, setCustomCmd] = useState("");
-  const [runningCmd, setRunningCmd] = useState<string | null>(null);
-
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [showPreview, setShowPreview] = useState(true);
+  const [showAiSidebar, setShowAiSidebar] = useState(true);
   const [viewport, setViewport] = useState<"desktop" | "tablet" | "mobile">("desktop");
 
   const [aiCommand, setAiCommand] = useState("");
@@ -246,17 +237,6 @@ export function ProjectsView() {
   }, [activeProj?.id]);
 
   useEffect(() => {
-    const unlistenOut = subscribeEvent(events.onProjectCommandOutput, (ev) => {
-      if (activeProj && ev.project_id !== activeProj.id) return;
-      setLogs((prev) => [...prev.slice(-249), { stream: ev.stream, line: ev.line }]);
-      if (ev.dev_url) {
-        setPreviewUrl(ev.dev_url);
-        setShowPreview(true);
-      }
-      if (ev.exited) {
-        setRunningCmd(null);
-      }
-    });
     const unlistenCreated = subscribeEvent(events.onProjectCreated, (proj) => {
       void refreshProjects(proj.id).then(() => {
         setActiveProj(proj);
@@ -269,11 +249,10 @@ export function ProjectsView() {
       }
     });
     return () => {
-      unlistenOut();
       unlistenCreated();
       unlistenBuild();
     };
-  }, [activeProj?.id, refreshProjects]);
+  }, [refreshProjects]);
 
   const handleSaveFile = useCallback(async () => {
     if (!activeProj || !selectedFile) return;
@@ -336,13 +315,6 @@ export function ProjectsView() {
         setPreviewUrl(result.preview_url);
         setShowPreview(true);
       }
-      setLogs((prev) => [
-        ...prev,
-        {
-          stream: "system",
-          line: `AI built "${result.project.name}" (${result.written_files.length} generated files)`,
-        },
-      ]);
     } catch (err) {
       setError(normalizeError(err).message);
       setBuildProgress(null);
@@ -426,20 +398,37 @@ export function ProjectsView() {
     }
   };
 
-  const handleRunCmd = async (command: string) => {
-    const trimmed = command.trim();
-    if (!activeProj || !trimmed) return;
-    setError(null);
-    setTerminalOpen(true);
-    setRunningCmd(trimmed);
-    setLogs((prev) => [...prev, { stream: "cmd", line: `$ ${trimmed}` }]);
-    try {
-      await api.runProjectCommand(activeProj.id, trimmed);
-    } catch (err) {
-      setError(normalizeError(err).message);
-      setRunningCmd(null);
-    }
-  };
+  const handleDevUrl = useCallback((url: string) => {
+    setPreviewUrl(url);
+    setShowPreview(true);
+  }, []);
+
+  const handleAiFilesChanged = useCallback(
+    async (writtenFiles: string[], deletedFiles: string[]) => {
+      if (!activeProj) return;
+      const remainingTabs = openTabs.filter((t) => !deletedFiles.includes(t));
+      setOpenTabs(remainingTabs);
+
+      await refreshProjectFiles(activeProj, true);
+
+      if (selectedFile && deletedFiles.includes(selectedFile)) {
+        const fallbackTab = remainingTabs[remainingTabs.length - 1] ?? writtenFiles[0];
+        if (fallbackTab) {
+          await handleOpenFile(activeProj.id, fallbackTab);
+        } else {
+          setSelectedFile(null);
+          setEditorContent("");
+          setSavedContent("");
+        }
+      } else if (selectedFile && writtenFiles.includes(selectedFile)) {
+        await handleOpenFile(activeProj.id, selectedFile);
+      } else if (!selectedFile && writtenFiles.length > 0) {
+        await handleOpenFile(activeProj.id, writtenFiles[0]);
+      }
+      setPreviewNonce((n) => n + 1);
+    },
+    [activeProj, openTabs, selectedFile, refreshProjectFiles, handleOpenFile]
+  );
 
   const handleStartPreview = async () => {
     if (!activeProj) return;
@@ -570,6 +559,18 @@ export function ProjectsView() {
               >
                 {shouldShowPreview ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                 Preview
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAiSidebar((s) => !s)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 ${
+                  showAiSidebar
+                    ? "border-accent/40 bg-accent/10 text-accent"
+                    : "border-border bg-surface-2 text-muted hover:text-text"
+                }`}
+              >
+                <Bot className="h-3.5 w-3.5" />
+                AI Assistant
               </button>
             </>
           )}
@@ -883,134 +884,25 @@ export function ProjectsView() {
               )}
             </div>
 
-            {/* Integrated Multi-Language Terminal & Quick Actions */}
-            <div
-              className={`flex shrink-0 flex-col border-t border-border bg-bg ${
-                terminalOpen ? "h-48" : "h-9"
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-3 py-1 text-[11px]">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setTerminalOpen((o) => !o)}
-                    className="inline-flex items-center gap-1 font-medium text-text"
-                  >
-                    <Terminal className="h-3.5 w-3.5 text-accent" />
-                    Runner
-                    {runningCmd && (
-                      <span className="ml-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-300">
-                        running
-                      </span>
-                    )}
-                  </button>
-
-                  {activeProj.template === "html" ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleStartPreview()}
-                      className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[10px] font-medium text-bg hover:opacity-90"
-                    >
-                      <Play className="h-2.5 w-2.5" /> Start Preview
-                    </button>
-                  ) : (
-                    activeTemplateInfo?.quick_commands.map((cmd) => (
-                      <button
-                        key={cmd}
-                        type="button"
-                        onClick={() => void handleRunCmd(cmd)}
-                        className="rounded-md border border-border bg-surface-2 px-2 py-0.5 font-mono text-[10px] text-text hover:border-accent/40"
-                      >
-                        {cmd}
-                      </button>
-                    ))
-                  )}
-
-                  {activeProj.template !== "html" && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void api.stopProjectCommand(activeProj.id);
-                        setRunningCmd(null);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10"
-                    >
-                      <Square className="h-2.5 w-2.5" /> Stop
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setLogs([])}
-                  className="text-muted hover:text-text"
-                >
-                  Clear
-                </button>
-              </div>
-
-              {terminalOpen && (
-                <>
-                  <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed">
-                    {logs.length === 0 ? (
-                      <div className="text-muted/70">
-                        Ready. Click a quick command above or enter an allow-listed command below
-                        (npm, node, python3, pip, pytest, uvicorn, cargo, go, javac, java, g++).
-                      </div>
-                    ) : (
-                      logs.map((entry, idx) => (
-                        <div
-                          key={idx}
-                          className={
-                            entry.stream === "cmd"
-                              ? "text-accent"
-                              : entry.stream === "stderr"
-                              ? "text-red-300"
-                              : entry.stream === "system"
-                              ? "text-emerald-300"
-                              : "text-text/90"
-                          }
-                        >
-                          {entry.line}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!customCmd.trim()) return;
-                      const toRun = customCmd.trim();
-                      setCustomCmd("");
-                      void handleRunCmd(toRun);
-                    }}
-                    className="flex items-center gap-2 border-t border-border/70 px-3 py-1"
-                  >
-                    <span className="font-mono text-[11px] text-accent">$</span>
-                    <input
-                      type="text"
-                      value={customCmd}
-                      onChange={(e) => setCustomCmd(e.target.value)}
-                      placeholder="Run command (e.g. python3 main.py, cargo run, npm run build)..."
-                      className="flex-1 bg-transparent font-mono text-[11px] text-text placeholder:text-muted/50 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={!customCmd.trim()}
-                      className="rounded-md border border-border px-2 py-0.5 text-[10px] text-text hover:bg-surface-2 disabled:opacity-40"
-                    >
-                      Run
-                    </button>
-                  </form>
-                </>
-              )}
-            </div>
+            {/* Real Interactive PTY Terminal */}
+            <ProjectTerminal
+              projectId={activeProj.id}
+              template={activeProj.template}
+              quickCommands={activeTemplateInfo?.quick_commands ?? []}
+              onDevUrl={handleDevUrl}
+              onStartHtmlPreview={() => void handleStartPreview()}
+              onError={(msg) => setError(msg)}
+            />
           </div>
         )}
 
         {/* Right Live Preview Panel */}
         {activeProj && shouldShowPreview && (
-          <div className="flex w-[38%] min-w-[300px] shrink-0 flex-col overflow-hidden bg-surface">
+          <div
+            className={`flex shrink-0 flex-col overflow-hidden bg-surface ${
+              showAiSidebar ? "w-[32%] min-w-[260px]" : "w-[38%] min-w-[300px]"
+            }`}
+          >
             <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 py-1">
                 <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
@@ -1096,13 +988,25 @@ export function ProjectsView() {
             ) : (
               <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-muted">
                 {activeProj.template === "html"
-                  ? 'Click "Start Preview" in the Runner bar to view your HTML site.'
+                  ? 'Click "Start Preview" in the Terminal bar to view your HTML site.'
                   : `Run "${
                       activeTemplateInfo?.quick_commands[0] ?? "npm install"
                     }" then start the dev server to launch live preview.`}
               </div>
             )}
           </div>
+        )}
+
+        {/* Per-Project AI Side Navbar */}
+        {activeProj && showAiSidebar && (
+          <ProjectAiSidebar
+            project={activeProj}
+            activeFile={selectedFile}
+            fileCount={files.filter((f) => !f.is_dir).length}
+            onOpenFile={(path) => void handleOpenFile(activeProj.id, path)}
+            onFilesChanged={handleAiFilesChanged}
+            onClose={() => setShowAiSidebar(false)}
+          />
         )}
       </div>
 

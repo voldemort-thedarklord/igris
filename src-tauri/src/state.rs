@@ -10,6 +10,7 @@ use igris_core::error::{AppError, AppResult, ErrorKind};
 use igris_core::mail::tools::register_mail_tools;
 use igris_core::projects::commands::ProjectProcessManager;
 use igris_core::projects::preview_server::StaticPreviewManager;
+use igris_core::projects::terminal::ProjectTerminalManager;
 use igris_core::projects::tools::register_project_tools;
 use igris_core::secrets::{KeyringStore, SecretStore};
 use igris_core::settings::get_setting;
@@ -50,6 +51,8 @@ pub struct AppState {
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionPayload>>>>,
     pub proc_mgr: Arc<ProjectProcessManager>,
     pub preview_mgr: Arc<StaticPreviewManager>,
+    pub terminal_mgr: Arc<ProjectTerminalManager>,
+    pub project_ai_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub voice_ctrl: Arc<VoiceController>,
     pub tts: Arc<SpeechSynthesizer>,
     pub active_voice_conversation_id: Arc<Mutex<Option<String>>>,
@@ -91,6 +94,8 @@ impl AppState {
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             proc_mgr: Arc::new(ProjectProcessManager::new()),
             preview_mgr: Arc::new(StaticPreviewManager::new()),
+            terminal_mgr: Arc::new(ProjectTerminalManager::new()),
+            project_ai_cancels: Arc::new(Mutex::new(HashMap::new())),
             voice_ctrl,
             tts: Arc::new(SpeechSynthesizer::with_tts_dir(tts_dir)),
             active_voice_conversation_id: Arc::new(Mutex::new(None)),

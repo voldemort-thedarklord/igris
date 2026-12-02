@@ -2,7 +2,8 @@ use igris_core::error::AppError;
 use igris_core::ollama::client::OllamaClient;
 use igris_core::projects::builder::{
     derive_project_name, detect_template_from_prompt, parse_build_command,
-    run_build_project_pipeline, BuildIntent, BuildProjectResult, ProjectBuildProgressEvent,
+    run_build_project_pipeline, run_project_ai_edit, BuildIntent, BuildProjectResult,
+    ProjectAiEditResult, ProjectAiMessage, ProjectAiStreamEvent, ProjectBuildProgressEvent,
 };
 use igris_core::projects::commands::ProjectCommandOutputEvent;
 use igris_core::projects::sandbox::resolve_sandboxed;
@@ -13,6 +14,7 @@ use igris_core::projects::templates::{
     write_project_file as core_write_file, ProjectFileEntry, ProjectRecord, ProjectTemplate,
     ProjectTemplateInfo,
 };
+use igris_core::projects::terminal::ProjectTerminalOutputEvent;
 use igris_core::settings::{get_setting_string, set_setting};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::watch;
@@ -89,6 +91,10 @@ pub async fn delete_project(
 ) -> Result<(), AppError> {
     state.proc_mgr.stop_project(&project_id).await;
     state.preview_mgr.stop_project(&project_id);
+    state.terminal_mgr.close_session(&project_id);
+    if let Some(tx) = state.project_ai_cancels.lock().await.remove(&project_id) {
+        let _ = tx.send(true);
+    }
     let db = state.require_db()?;
     tokio::task::spawn_blocking(move || delete_project_record(&db, &project_id))
         .await
@@ -281,4 +287,127 @@ pub async fn build_project_with_ai(
 
     let _ = app.emit("projects://created", &result.project);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn start_project_terminal(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<bool, AppError> {
+    let (db, ws) = resolve_ws(&state).await?;
+    let pid_c = project_id.clone();
+    let proj_dir = tokio::task::spawn_blocking(move || {
+        let proj = find_project(&db, &pid_c)?;
+        resolve_sandboxed(&ws, &proj.rel_path)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    let app_emit = app.clone();
+    state
+        .terminal_mgr
+        .start_or_attach(&project_id, &proj_dir, cols, rows, move |ev: ProjectTerminalOutputEvent| {
+            let _ = app_emit.emit("projects://terminal-output", ev);
+        })
+}
+
+#[tauri::command]
+pub async fn write_project_terminal(
+    state: State<'_, AppState>,
+    project_id: String,
+    data: String,
+) -> Result<(), AppError> {
+    state.terminal_mgr.write_input(&project_id, &data)
+}
+
+#[tauri::command]
+pub async fn resize_project_terminal(
+    state: State<'_, AppState>,
+    project_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), AppError> {
+    state.terminal_mgr.resize(&project_id, cols, rows)
+}
+
+#[tauri::command]
+pub async fn close_project_terminal(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<(), AppError> {
+    state.terminal_mgr.close_session(&project_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn project_ai_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    instruction: String,
+    active_file: Option<String>,
+    history: Vec<ProjectAiMessage>,
+) -> Result<ProjectAiEditResult, AppError> {
+    let trimmed = instruction.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("Enter an instruction or question."));
+    }
+
+    let (db, ws) = resolve_ws(&state).await?;
+    let db_c = db.clone();
+    let pid_c = project_id.clone();
+    let (proj, active_model, ollama_url) = tokio::task::spawn_blocking(move || {
+        let proj = find_project(&db_c, &pid_c)?;
+        let m = get_setting_string(&db_c, "active_model")?;
+        let u = get_setting_string(&db_c, "ollama_url")?;
+        Ok::<_, AppError>((proj, m, u))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    let model_name = active_model.ok_or_else(|| {
+        AppError::validation("No active Ollama model selected. Choose one in Settings.")
+    })?;
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    {
+        let mut cancels = state.project_ai_cancels.lock().await;
+        if let Some(prev) = cancels.insert(project_id.clone(), cancel_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    let client = OllamaClient::new(ollama_url);
+    let app_ev = app.clone();
+    let res = run_project_ai_edit(
+        &client,
+        &model_name,
+        &ws,
+        &proj,
+        trimmed,
+        active_file.as_deref(),
+        &history,
+        cancel_rx,
+        move |ev: ProjectAiStreamEvent| {
+            let _ = app_ev.emit("projects://ai-event", ev);
+        },
+    )
+    .await;
+
+    state.project_ai_cancels.lock().await.remove(&project_id);
+    res
+}
+
+#[tauri::command]
+pub async fn cancel_project_ai(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<(), AppError> {
+    if let Some(tx) = state.project_ai_cancels.lock().await.remove(&project_id) {
+        let _ = tx.send(true);
+    }
+    Ok(())
 }

@@ -348,6 +348,12 @@ pub fn run() {
             commands::projects::list_project_templates,
             commands::projects::delete_project_file,
             commands::projects::build_project_with_ai,
+            commands::projects::start_project_terminal,
+            commands::projects::write_project_terminal,
+            commands::projects::resize_project_terminal,
+            commands::projects::close_project_terminal,
+            commands::projects::project_ai_chat,
+            commands::projects::cancel_project_ai,
             commands::voice::get_voice_config,
             commands::voice::set_voice_config,
             commands::voice::get_voice_state,
@@ -392,6 +398,7 @@ pub fn run() {
             state.voice_ctrl.stop();
             state.tts.stop();
             tauri::async_runtime::block_on(state.proc_mgr.stop_all());
+            state.terminal_mgr.close_all();
             state.preview_mgr.stop_all();
             if let Ok(db) = state.require_db() {
                 let _ = db.checkpoint();
